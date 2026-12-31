@@ -1,0 +1,501 @@
+/// BGP-4 wire message decoder and encoder (RFC 4271 / 2918 / 4760 / 5492 / 6793 / 7911 / 8654 / 9072).
+namespace bgp_mrt_wire
+
+// ---------------------------------------------------------------------------
+// BGP Message Types
+// ---------------------------------------------------------------------------
+
+/// BGP-4 `UPDATE` message (RFC 4271 §4.3).
+@derive(Eq, Show)
+pub struct UpdateMessage {
+    pub withdrawn_routes: Vec<NlriPrefix>
+    pub attributes: Vec<PathAttribute>
+    pub nlri: Vec<NlriPrefix>
+}
+
+/// Create an empty `UpdateMessage` (End-of-RIB marker for IPv4 unicast).
+pub fn UpdateMessage.empty() -> UpdateMessage {
+    UpdateMessage {
+        withdrawn_routes: [],
+        attributes: [],
+        nlri: [],
+    }
+}
+
+/// Complete decoded BGP-4 message (RFC 4271 §4 + RFC 2918).
+@derive(Eq, Show)
+pub enum BgpMessage {
+    Open(OpenMessage)
+    Update(UpdateMessage)
+    Notification(NotificationMessage)
+    KeepAlive
+    RouteRefresh(RouteRefreshMessage)
+}
+
+/// Return the `BgpMessageType` discriminant of a `BgpMessage`.
+pub fn BgpMessage.msg_type(m: BgpMessage) -> BgpMessageType {
+    match m {
+        .Open(_) => .Open,
+        .Update(_) => .Update,
+        .Notification(_) => .Notification,
+        .KeepAlive => .KeepAlive,
+        .RouteRefresh(_) => .RouteRefresh,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OPEN Decoding & Encoding (RFC 4271 / 5492 / 9072)
+// ---------------------------------------------------------------------------
+
+priv fn decode_capability(code: u8, mut body: Reader) -> Capability fails { WireError } {
+    let len: u64 = body.remaining()
+    match code {
+        1u8 => {
+            if len != 4u64 {
+                fail .InvalidAttributeLength { attr_type: code, length: len.to_u16() }
+            }
+            let afi: Afi = Afi.from_u16(body.read_u16_be()?)
+            let _reserved: u8 = body.read_u8()?
+            let safi: Safi = Safi.from_u8(body.read_u8()?)
+            .Multiprotocol { afi, safi }
+        },
+        2u8 => {
+            if len != 0u64 {
+                fail .InvalidAttributeLength { attr_type: code, length: len.to_u16() }
+            }
+            .RouteRefresh
+        },
+        5u8 => {
+            if (len % 6u64) != 0u64 {
+                fail .InvalidAttributeLength { attr_type: code, length: len.to_u16() }
+            }
+            let entries: Vec<ExtendedNextHopEntry> = Vec.with_capacity<ExtendedNextHopEntry>(len / 6u64)
+            while !body.is_empty() {
+                let nlri_afi: Afi = Afi.from_u16(body.read_u16_be()?)
+                let safi_u16: u16 = body.read_u16_be()?
+                if safi_u16 > 255u16 {
+                    fail .InvalidSafi { raw: 255u8 }
+                }
+                let nlri_safi: Safi = Safi.from_u8(safi_u16.to_u8())
+                let nexthop_afi: Afi = Afi.from_u16(body.read_u16_be()?)
+                entries.push(ExtendedNextHopEntry { nlri_afi, nlri_safi, nexthop_afi })
+            }
+            .ExtendedNextHop { entries }
+        },
+        6u8 => {
+            if len != 0u64 {
+                fail .InvalidAttributeLength { attr_type: code, length: len.to_u16() }
+            }
+            .BgpExtendedMessage
+        },
+        64u8 => {
+            if len < 2u64 || ((len - 2u64) & 3u64) != 0u64 {
+                fail .InvalidAttributeLength { attr_type: code, length: len.to_u16() }
+            }
+            let flags_time: u16 = body.read_u16_be()?
+            let restart_state: bool = (flags_time & 0x8000u16) != 0u16
+            let restart_time: u16 = flags_time & 0x0FFFu16
+            let af_count: u64 = (len - 2u64) >> 2u64
+            let address_families: Vec<GracefulRestartAf> = Vec.with_capacity<GracefulRestartAf>(af_count)
+            while !body.is_empty() {
+                let afi: Afi = Afi.from_u16(body.read_u16_be()?)
+                let safi: Safi = Safi.from_u8(body.read_u8()?)
+                let af_flags: u8 = body.read_u8()?
+                address_families.push(GracefulRestartAf {
+                    afi,
+                    safi,
+                    forwarding_state: (af_flags & 0x80u8) != 0u8,
+                })
+            }
+            .GracefulRestart { restart_state, restart_time, address_families }
+        },
+        65u8 => {
+            if len != 4u64 {
+                fail .InvalidAttributeLength { attr_type: code, length: len.to_u16() }
+            }
+            .FourOctetAs { asn: body.read_u32_be()? }
+        },
+        69u8 => {
+            if (len & 3u64) != 0u64 {
+                fail .InvalidAttributeLength { attr_type: code, length: len.to_u16() }
+            }
+            let entries: Vec<AddPathEntry> = Vec.with_capacity<AddPathEntry>(len >> 2u64)
+            while !body.is_empty() {
+                let afi: Afi = Afi.from_u16(body.read_u16_be()?)
+                let safi: Safi = Safi.from_u8(body.read_u8()?)
+                let mode: AddPathMode = AddPathMode.from_u8(body.read_u8()?)?
+                entries.push(AddPathEntry { afi, safi, mode })
+            }
+            .AddPath { entries }
+        },
+        70u8 => {
+            if len != 0u64 {
+                fail .InvalidAttributeLength { attr_type: code, length: len.to_u16() }
+            }
+            .EnhancedRouteRefresh
+        },
+        _ => .Unknown { code, data: body.read_vec(len)? },
+    }
+}
+
+/// Decode a BGP OPEN message body (after the 19-byte BGP header).
+pub fn decode_open_body(mut r: Reader) -> OpenMessage fails { WireError } {
+    let version: u8 = r.read_u8()?
+    let my_as: u16 = r.read_u16_be()?
+    let hold_time: u16 = r.read_u16_be()?
+    let bgp_identifier: Ipv4Addr = r.read_ipv4()?
+    let raw_opt_len: u8 = r.read_u8()?
+
+    let extended_opt_params: bool = false
+    let opt_len: u16 = raw_opt_len.to_u16()
+
+    // RFC 9072 extended optional parameters framing: Non-Ext OP Len != 0 and next byte == 255.
+    let next_is_255: bool = match r.peek_u8() {
+        .Some(b) => b == 255u8,
+        .None => false,
+    }
+    if raw_opt_len == 0u8 && next_is_255 {
+        fail .InvalidOpenOptParamLen { declared: 0u16, available: r.remaining() }
+    }
+    if raw_opt_len != 0u8 && next_is_255 {
+        let _ext_marker: u8 = r.read_u8()?
+        extended_opt_params = true
+        opt_len = r.read_u16_be()?
+    }
+
+    if opt_len.to_u64() != r.remaining() {
+        fail .InvalidOpenOptParamLen { declared: opt_len, available: r.remaining() }
+    }
+
+    let opt_params: Vec<OptParam> = []
+    while !r.is_empty() {
+        let param_type: u8 = r.read_u8()?
+        let param_len: u16 = if extended_opt_params {
+            r.read_u16_be()?
+        } else {
+            r.read_u8()?.to_u16()
+        }
+        let param_body: Reader = r.sub_reader(param_len.to_u64())?
+        if param_type == 2u8 {
+            let caps: Vec<Capability> = []
+            while !param_body.is_empty() {
+                let cap_code: u8 = param_body.read_u8()?
+                let cap_len: u8 = param_body.read_u8()?
+                let cap_body: Reader = param_body.sub_reader(cap_len.to_u64())?
+                caps.push(decode_capability(cap_code, mut cap_body)?)
+            }
+            opt_params.push(.Capabilities { caps })
+        } else {
+            let data: Vec<u8> = param_body.read_vec(param_len.to_u64())?
+            opt_params.push(.Raw { param_type, data })
+        }
+    }
+
+    OpenMessage {
+        version,
+        my_as,
+        hold_time,
+        bgp_identifier,
+        extended_opt_params,
+        opt_params,
+    }
+}
+
+priv fn encode_capability(cap: Capability, mut out: std.bytes.Bytes) fails { WireError } {
+    let val: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    match cap {
+        .Multiprotocol { afi, safi } => {
+            val.push_u16_be(afi.to_u16())
+            val.push_byte(0u8)
+            val.push_byte(safi.to_u8())
+        },
+        .RouteRefresh => (),
+        .ExtendedNextHop { entries } => {
+            let i: u64 = 0u64
+            while i < entries.len() {
+                let e: ExtendedNextHopEntry = entries[i]
+                val.push_u16_be(e.nlri_afi.to_u16())
+                val.push_u16_be(e.nlri_safi.to_u8().to_u16())
+                val.push_u16_be(e.nexthop_afi.to_u16())
+                i += 1u64
+            }
+        },
+        .BgpExtendedMessage => (),
+        .GracefulRestart { restart_state, restart_time, address_families } => {
+            let ft: u16 = (if restart_state { 0x8000u16 } else { 0u16 }) | (restart_time & 0x0FFFu16)
+            val.push_u16_be(ft)
+            let i: u64 = 0u64
+            while i < address_families.len() {
+                let af: GracefulRestartAf = address_families[i]
+                val.push_u16_be(af.afi.to_u16())
+                val.push_byte(af.safi.to_u8())
+                val.push_byte(if af.forwarding_state { 0x80u8 } else { 0u8 })
+                i += 1u64
+            }
+        },
+        .FourOctetAs { asn } => val.push_u32_be(asn),
+        .AddPath { entries } => {
+            let i: u64 = 0u64
+            while i < entries.len() {
+                let e: AddPathEntry = entries[i]
+                val.push_u16_be(e.afi.to_u16())
+                val.push_byte(e.safi.to_u8())
+                val.push_byte(e.mode.to_u8())
+                i += 1u64
+            }
+        },
+        .EnhancedRouteRefresh => (),
+        .Unknown { data, .. } => val.push_bytes(data.view_of()),
+    }
+    if val.len() > 255u64 {
+        fail .ValueTooLarge { value: val.len(), max: 255u64 }
+    }
+    out.push_byte(cap.code())
+    out.push_byte(val.len().to_u8())
+    out.push_bytes(val.view_of())
+}
+
+/// Encode a BGP OPEN message body (without the 19-byte BGP header) into `out`.
+pub fn encode_open_body(msg: OpenMessage, mut out: std.bytes.Bytes) fails { WireError } {
+    // First encode each optional parameter payload so we know whether RFC 9072 extended framing is required.
+    let types: Vec<u8> = Vec.with_capacity<u8>(msg.opt_params.len())
+    let payloads: Vec<Vec<u8>> = Vec.with_capacity<Vec<u8>>(msg.opt_params.len())
+    let values_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < msg.opt_params.len() {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+        let ptype: u8 = match msg.opt_params[i] {
+            .Capabilities { caps } => {
+                let j: u64 = 0u64
+                while j < caps.len() {
+                    encode_capability(caps[j], mut buf)?
+                    j += 1u64
+                }
+                2u8
+            },
+            .Raw { param_type, data } => {
+                if param_type == 255u8 {
+                    fail .InconsistentEncoding
+                }
+                buf.push_bytes(data.view_of())
+                param_type
+            },
+        }
+        values_len += buf.len()
+        types.push(ptype)
+        payloads.push(std.bytes.Bytes.into_vec(move buf))
+        i += 1u64
+    }
+
+    let std_total: u64 = (2u64 * msg.opt_params.len()) + values_len
+    let use_ext: bool = msg.extended_opt_params || std_total > 255u64
+    let total_len: u64 = if use_ext {
+        (3u64 * msg.opt_params.len()) + values_len
+    } else {
+        std_total
+    }
+    if total_len > 65535u64 {
+        fail .ValueTooLarge { value: total_len, max: 65535u64 }
+    }
+
+    out.push_byte(msg.version)
+    out.push_u16_be(msg.my_as)
+    out.push_u16_be(msg.hold_time)
+    encode_ipv4(msg.bgp_identifier, mut out)
+
+    if use_ext {
+        out.push_byte(255u8)
+        out.push_byte(255u8)
+        out.push_u16_be(total_len.to_u16())
+    } else {
+        out.push_byte(total_len.to_u8())
+    }
+
+    let k: u64 = 0u64
+    while k < types.len() {
+        out.push_byte(types[k])
+        let pbytes: [u8] = payloads[k].view_of()
+        if use_ext {
+            out.push_u16_be(pbytes.len().to_u16())
+        } else {
+            out.push_byte(pbytes.len().to_u8())
+        }
+        out.push_bytes(pbytes)
+        k += 1u64
+    }
+}
+
+// ---------------------------------------------------------------------------
+// UPDATE, NOTIFICATION, ROUTE_REFRESH Decoding & Encoding
+// ---------------------------------------------------------------------------
+
+/// Decode a BGP UPDATE message body (after the 19-byte BGP header).
+pub fn decode_update_body(
+    mut r: Reader,
+    asn_len: AsnLength,
+    add_path: bool,
+) -> UpdateMessage fails { WireError } {
+    let opts: NlriDecodeOptions = NlriDecodeOptions { add_path, strict_bits: false }
+    let withdrawn_len: u16 = r.read_u16_be()?
+    let withdrawn_reader: Reader = r.sub_reader(withdrawn_len.to_u64())?
+    let withdrawn_routes: Vec<NlriPrefix> = read_nlri_list(mut withdrawn_reader, .Ipv4, opts)?
+
+    let attr_len: u16 = r.read_u16_be()?
+    let attr_reader: Reader = r.sub_reader(attr_len.to_u64())?
+    let attributes: Vec<PathAttribute> = decode_path_attributes(mut attr_reader, asn_len, add_path, .None)?
+
+    let nlri: Vec<NlriPrefix> = read_nlri_list(mut r, .Ipv4, opts)?
+
+    UpdateMessage {
+        withdrawn_routes,
+        attributes,
+        nlri,
+    }
+}
+
+/// Encode a BGP UPDATE message body (without the 19-byte BGP header) into `out`.
+pub fn encode_update_body(
+    msg: UpdateMessage,
+    asn_len: AsnLength,
+    mut out: std.bytes.Bytes,
+) fails { WireError } {
+    let wd_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(msg.withdrawn_routes.len() * 5u64)
+    let i: u64 = 0u64
+    while i < msg.withdrawn_routes.len() {
+        let p: NlriPrefix = msg.withdrawn_routes[i]
+        if !(p.prefix is .V4(_)) {
+            fail .InconsistentEncoding
+        }
+        encode_nlri_prefix(p, mut wd_buf)?
+        i += 1u64
+    }
+    if wd_buf.len() > 65535u64 {
+        fail .ValueTooLarge { value: wd_buf.len(), max: 65535u64 }
+    }
+    out.push_u16_be(wd_buf.len().to_u16())
+    out.push_bytes(wd_buf.view_of())
+
+    let attr_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(msg.attributes.len() * 16u64)
+    encode_path_attributes(msg.attributes.view_of(), asn_len, false, mut attr_buf)?
+    if attr_buf.len() > 65535u64 {
+        fail .ValueTooLarge { value: attr_buf.len(), max: 65535u64 }
+    }
+    out.push_u16_be(attr_buf.len().to_u16())
+    out.push_bytes(attr_buf.view_of())
+
+    let j: u64 = 0u64
+    while j < msg.nlri.len() {
+        let p: NlriPrefix = msg.nlri[j]
+        if !(p.prefix is .V4(_)) {
+            fail .InconsistentEncoding
+        }
+        encode_nlri_prefix(p, mut out)?
+        j += 1u64
+    }
+}
+
+/// Decode a BGP NOTIFICATION message body (after the 19-byte BGP header).
+pub fn decode_notification_body(mut r: Reader) -> NotificationMessage fails { WireError } {
+    let error_code: u8 = r.read_u8()?
+    let error_subcode: u8 = r.read_u8()?
+    let data: Vec<u8> = r.read_vec(r.remaining())?
+    NotificationMessage { error_code, error_subcode, data }
+}
+
+/// Encode a BGP NOTIFICATION message body into `out`.
+pub fn encode_notification_body(msg: NotificationMessage, mut out: std.bytes.Bytes) {
+    out.push_byte(msg.error_code)
+    out.push_byte(msg.error_subcode)
+    out.push_bytes(msg.data.view_of())
+}
+
+/// Decode a BGP ROUTE-REFRESH message body (after the 19-byte BGP header).
+pub fn decode_route_refresh_body(mut r: Reader) -> RouteRefreshMessage fails { WireError } {
+    let afi: Afi = Afi.from_u16(r.read_u16_be()?)
+    let subtype: u8 = r.read_u8()?
+    let safi: Safi = Safi.from_u8(r.read_u8()?)
+    let data: Vec<u8> = r.read_vec(r.remaining())?
+    RouteRefreshMessage { afi, subtype, safi, data }
+}
+
+/// Encode a BGP ROUTE-REFRESH message body into `out`.
+pub fn encode_route_refresh_body(msg: RouteRefreshMessage, mut out: std.bytes.Bytes) {
+    out.push_u16_be(msg.afi.to_u16())
+    out.push_byte(msg.subtype)
+    out.push_byte(msg.safi.to_u8())
+    out.push_bytes(msg.data.view_of())
+}
+
+// ---------------------------------------------------------------------------
+// Complete BGP-4 Message Decode / Encode
+// ---------------------------------------------------------------------------
+
+/// Decode one complete BGP-4 message (19-byte header + body) from `r`.
+pub fn decode_bgp_message(
+    mut r: Reader,
+    asn_len: AsnLength,
+    add_path: bool,
+) -> BgpMessage fails { WireError } {
+    let hdr: BgpHeader = decode_bgp_header(mut r)?
+    let body: Reader = r.sub_reader(hdr.body_len())?
+    match hdr.msg_type {
+        .Open => .Open(decode_open_body(mut body)?),
+        .Update => .Update(decode_update_body(mut body, asn_len, add_path)?),
+        .Notification => .Notification(decode_notification_body(mut body)?),
+        .KeepAlive => .KeepAlive,
+        .RouteRefresh => .RouteRefresh(decode_route_refresh_body(mut body)?),
+    }
+}
+
+/// Decode a single BGP-4 message from a byte slice, rejecting any trailing bytes.
+pub fn decode_bgp_message_exact(
+    data: [u8],
+    asn_len: AsnLength,
+    add_path: bool,
+) -> BgpMessage fails { WireError } {
+    let r: Reader = Reader.new(data)
+    let msg: BgpMessage = decode_bgp_message(mut r, asn_len, add_path)?
+    if !r.is_empty() {
+        fail .TrailingBytes { remaining: r.remaining() }
+    }
+    msg
+}
+
+/// Encode a complete BGP-4 message (19-byte header + body) into `out`.
+pub fn encode_bgp_message(
+    msg: BgpMessage,
+    asn_len: AsnLength,
+    mut out: std.bytes.Bytes,
+) fails { WireError } {
+    let start: u64 = out.len()
+    let msg_type: BgpMessageType = msg.msg_type()
+    // Reserve 19-byte BGP header with placeholder length; patched in place after body encoding.
+    encode_bgp_header(BgpHeader { length: 19u16, msg_type }, mut out)
+    match msg {
+        .Open(open_msg) => encode_open_body(open_msg, mut out)?,
+        .Update(upd_msg) => encode_update_body(upd_msg, asn_len, mut out)?,
+        .Notification(notif_msg) => encode_notification_body(notif_msg, mut out),
+        .KeepAlive => (),
+        .RouteRefresh(rr_msg) => encode_route_refresh_body(rr_msg, mut out),
+    }
+    let total: u64 = out.len() - start
+    let max_len: u64 = match msg_type {
+        .Open => BGP_MAX_MESSAGE_LEN.to_u64(),
+        .KeepAlive => BGP_HEADER_LEN,
+        .Update | .Notification | .RouteRefresh => BGP_EXTENDED_MAX_MESSAGE_LEN.to_u64(),
+    }
+    if total > max_len {
+        fail .ValueTooLarge { value: total, max: max_len }
+    }
+    out.put_u16_be(start + 16u64, total.to_u16())
+}
+
+/// Encode a complete BGP-4 message into a newly allocated `Vec<u8>`.
+pub fn encode_bgp_message_to_vec(
+    msg: BgpMessage,
+    asn_len: AsnLength,
+) -> Vec<u8> fails { WireError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    encode_bgp_message(msg, asn_len, mut buf)?
+    std.bytes.Bytes.into_vec(move buf)
+}

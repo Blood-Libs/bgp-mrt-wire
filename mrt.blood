@@ -1,0 +1,929 @@
+/// MRT Routing Information Export Format (RFC 6396 / RFC 8050) decoder and encoder.
+///
+/// Supports:
+/// - Common Header (12 bytes) and Extended Timestamp (`_ET`, 16 bytes) headers
+/// - `TABLE_DUMP_V2` (type 13): `PEER_INDEX_TABLE` (1), `RIB_IPV4_UNICAST` (2),
+///   `RIB_IPV4_MULTICAST` (3), `RIB_IPV6_UNICAST` (4), `RIB_IPV6_MULTICAST` (5),
+///   `RIB_GENERIC` (6), and RFC 8050 ADD-PATH variants (8..=12)
+/// - `BGP4MP` (type 16) and `BGP4MP_ET` (type 17): `STATE_CHANGE` / `STATE_CHANGE_AS4`,
+///   `MESSAGE` / `MESSAGE_AS4`, `MESSAGE_LOCAL` / `MESSAGE_AS4_LOCAL`,
+///   `MESSAGE_ADDPATH` / `MESSAGE_AS4_ADDPATH`, `MESSAGE_LOCAL_ADDPATH` / `MESSAGE_AS4_LOCAL_ADDPATH`
+namespace bgp_mrt_wire
+
+// ---------------------------------------------------------------------------
+// MRT Common Header (RFC 6396 §2 & §3)
+// ---------------------------------------------------------------------------
+
+/// Base MRT common header length (12 bytes).
+pub const MRT_HEADER_LEN: u64 = 12u64
+
+/// Extended Timestamp (`_ET`) MRT header length (16 bytes).
+pub const MRT_ET_HEADER_LEN: u64 = 16u64
+
+/// Peer type bitmask flags in `TABLE_DUMP_V2 / PEER_INDEX_TABLE` (RFC 6396 §4.3.1).
+pub const PEER_TYPE_IPV6: u8 = 0x01u8
+pub const PEER_TYPE_AS32: u8 = 0x02u8
+
+/// MRT record type codes (RFC 6396 §4).
+@derive(Copy, Eq, Show)
+pub enum MrtType {
+    Ospfv2
+    TableDump
+    TableDumpV2
+    Bgp4Mp
+    Bgp4MpEt
+    Isis
+    IsisEt
+    Ospfv3
+    Ospfv3Et
+    Other(u16)
+}
+
+/// Decode an `MrtType` from its 16-bit wire type code.
+@inline(always)
+pub fn MrtType.from_u16(raw: u16) -> MrtType {
+    match raw {
+        11u16 => .Ospfv2,
+        12u16 => .TableDump,
+        13u16 => .TableDumpV2,
+        16u16 => .Bgp4Mp,
+        17u16 => .Bgp4MpEt,
+        32u16 => .Isis,
+        33u16 => .IsisEt,
+        48u16 => .Ospfv3,
+        49u16 => .Ospfv3Et,
+        other => .Other(other),
+    }
+}
+
+/// Encode an `MrtType` to its 16-bit wire type code.
+@inline(always)
+pub fn MrtType.to_u16(t: MrtType) -> u16 {
+    match t {
+        .Ospfv2 => 11u16,
+        .TableDump => 12u16,
+        .TableDumpV2 => 13u16,
+        .Bgp4Mp => 16u16,
+        .Bgp4MpEt => 17u16,
+        .Isis => 32u16,
+        .IsisEt => 33u16,
+        .Ospfv3 => 48u16,
+        .Ospfv3Et => 49u16,
+        .Other(v) => v,
+    }
+}
+
+/// True iff this MRT type uses the Extended Timestamp (`_ET`, +4-byte microseconds) header.
+@inline(always)
+pub fn MrtType.is_extended_timestamp(t: MrtType) -> bool {
+    match t {
+        .Bgp4MpEt | .IsisEt | .Ospfv3Et => true,
+        _ => false,
+    }
+}
+
+/// Decoded MRT Common Header (`@derive(Copy)`).
+///
+/// For `_ET` records, `microseconds` is `.Some(us)` and `body_length` is the payload length
+/// **excluding** the 4-byte microsecond field (`wire_length - 4`), matching RFC 6396 §3 and `bgpkit-parser`.
+@derive(Copy, Eq, Show)
+pub struct MrtHeader {
+    pub timestamp: u32
+    pub microseconds: Option<u32>
+    pub mrt_type: MrtType
+    pub subtype: u16
+    pub body_length: u32
+}
+
+/// Decode an MRT Common Header (12 bytes, or 16 bytes for `_ET` types) with zero heap allocations.
+@inline
+@overflow(wrap)
+pub fn decode_mrt_header(mut r: Reader) -> MrtHeader fails { WireError } {
+    let at: u64 = r.pos()
+    if r.remaining() < MRT_HEADER_LEN {
+        fail .UnexpectedEof { offset: at, needed: MRT_HEADER_LEN }
+    }
+    let timestamp: u32 = r.read_u32_be()?
+    let raw_type: u16 = r.read_u16_be()?
+    let subtype: u16 = r.read_u16_be()?
+    let wire_len: u32 = r.read_u32_be()?
+    let mrt_type: MrtType = MrtType.from_u16(raw_type)
+
+    if mrt_type.is_extended_timestamp() {
+        if wire_len < 4u32 {
+            fail .InvalidMrtLength { length: wire_len }
+        }
+        let us: u32 = r.read_u32_be()?
+        MrtHeader {
+            timestamp,
+            microseconds: .Some(us),
+            mrt_type,
+            subtype,
+            body_length: wire_len - 4u32,
+        }
+    } else {
+        MrtHeader {
+            timestamp,
+            microseconds: .None,
+            mrt_type,
+            subtype,
+            body_length: wire_len,
+        }
+    }
+}
+
+/// Encode an MRT Common Header (12 bytes, or 16 bytes for `_ET` types) into `out`.
+pub fn encode_mrt_header(hdr: MrtHeader, mut out: std.bytes.Bytes) fails { WireError } {
+    out.push_u32_be(hdr.timestamp)
+    out.push_u16_be(hdr.mrt_type.to_u16())
+    out.push_u16_be(hdr.subtype)
+    match hdr.microseconds {
+        .Some(us) => {
+            if !hdr.mrt_type.is_extended_timestamp() {
+                fail .InconsistentEncoding
+            }
+            if hdr.body_length > 0xFFFF_FFFBu32 {
+                fail .ValueTooLarge { value: hdr.body_length.to_u64() + 4u64, max: 0xFFFF_FFFFu64 }
+            }
+            out.push_u32_be(hdr.body_length + 4u32)
+            out.push_u32_be(us)
+        },
+        .None => {
+            if hdr.mrt_type.is_extended_timestamp() {
+                fail .InconsistentEncoding
+            }
+            out.push_u32_be(hdr.body_length)
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// TABLE_DUMP_V2 Types (RFC 6396 §4.3 & RFC 8050 §4)
+// ---------------------------------------------------------------------------
+
+/// `TABLE_DUMP_V2` subtypes (type 13).
+@derive(Copy, Eq, Show)
+pub enum TableDumpV2Subtype {
+    PeerIndexTable
+    RibIpv4Unicast
+    RibIpv4Multicast
+    RibIpv6Unicast
+    RibIpv6Multicast
+    RibGeneric
+    RibIpv4UnicastAddPath
+    RibIpv4MulticastAddPath
+    RibIpv6UnicastAddPath
+    RibIpv6MulticastAddPath
+    RibGenericAddPath
+}
+
+/// Decode a `TableDumpV2Subtype` from its 16-bit wire subtype code.
+@inline(always)
+pub fn TableDumpV2Subtype.from_u16(raw: u16) -> TableDumpV2Subtype fails { WireError } {
+    match raw {
+        1u16 => .PeerIndexTable,
+        2u16 => .RibIpv4Unicast,
+        3u16 => .RibIpv4Multicast,
+        4u16 => .RibIpv6Unicast,
+        5u16 => .RibIpv6Multicast,
+        6u16 => .RibGeneric,
+        8u16 => .RibIpv4UnicastAddPath,
+        9u16 => .RibIpv4MulticastAddPath,
+        10u16 => .RibIpv6UnicastAddPath,
+        11u16 => .RibIpv6MulticastAddPath,
+        12u16 => .RibGenericAddPath,
+        _ => fail .InvalidMrtSubtype { mrt_type: 13u16, subtype: raw },
+    }
+}
+
+/// Encode a `TableDumpV2Subtype` to its 16-bit wire subtype code.
+@inline(always)
+pub fn TableDumpV2Subtype.to_u16(s: TableDumpV2Subtype) -> u16 {
+    match s {
+        .PeerIndexTable => 1u16,
+        .RibIpv4Unicast => 2u16,
+        .RibIpv4Multicast => 3u16,
+        .RibIpv6Unicast => 4u16,
+        .RibIpv6Multicast => 5u16,
+        .RibGeneric => 6u16,
+        .RibIpv4UnicastAddPath => 8u16,
+        .RibIpv4MulticastAddPath => 9u16,
+        .RibIpv6UnicastAddPath => 10u16,
+        .RibIpv6MulticastAddPath => 11u16,
+        .RibGenericAddPath => 12u16,
+    }
+}
+
+/// True iff this `TABLE_DUMP_V2` subtype carries RFC 8050 ADD-PATH path identifiers.
+@inline(always)
+pub fn TableDumpV2Subtype.is_add_path(s: TableDumpV2Subtype) -> bool {
+    match s {
+        .RibIpv4UnicastAddPath
+        | .RibIpv4MulticastAddPath
+        | .RibIpv6UnicastAddPath
+        | .RibIpv6MulticastAddPath
+        | .RibGenericAddPath => true,
+        _ => false,
+    }
+}
+
+/// Extract `(Afi, Safi)` for an AFI-specific RIB subtype.
+priv fn rib_subtype_afi_safi(s: TableDumpV2Subtype) -> (Afi, Safi) fails { WireError } {
+    match s {
+        .RibIpv4Unicast | .RibIpv4UnicastAddPath => (.Ipv4, .Unicast),
+        .RibIpv4Multicast | .RibIpv4MulticastAddPath => (.Ipv4, .Multicast),
+        .RibIpv6Unicast | .RibIpv6UnicastAddPath => (.Ipv6, .Unicast),
+        .RibIpv6Multicast | .RibIpv6MulticastAddPath => (.Ipv6, .Multicast),
+        _ => fail .InvalidMrtSubtype { mrt_type: 13u16, subtype: s.to_u16() },
+    }
+}
+
+/// Single peer entry inside `PEER_INDEX_TABLE` (`@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct PeerEntry {
+    pub peer_type: u8
+    pub peer_bgp_id: Ipv4Addr
+    pub peer_ip: IpAddr
+    pub peer_asn: u32
+}
+
+/// Construct a `PeerEntry` with consistent `peer_type` flags for `peer_ip` and `asn_len`.
+pub fn PeerEntry.new(
+    peer_bgp_id: Ipv4Addr,
+    peer_ip: IpAddr,
+    peer_asn: u32,
+    asn_len: AsnLength,
+) -> PeerEntry {
+    let flags: u8 = (if peer_ip.is_v6() { PEER_TYPE_IPV6 } else { 0u8 })
+        | (if asn_len.is_four_byte() { PEER_TYPE_AS32 } else { 0u8 })
+    PeerEntry {
+        peer_type: flags,
+        peer_bgp_id,
+        peer_ip,
+        peer_asn,
+    }
+}
+
+/// True iff this peer uses IPv6 (`peer_type & 0x01 != 0`).
+@inline(always)
+pub fn PeerEntry.is_ipv6(p: PeerEntry) -> bool {
+    (p.peer_type & PEER_TYPE_IPV6) != 0u8
+}
+
+/// True iff this peer uses 4-byte ASN (`peer_type & 0x02 != 0`).
+@inline(always)
+pub fn PeerEntry.is_asn32(p: PeerEntry) -> bool {
+    (p.peer_type & PEER_TYPE_AS32) != 0u8
+}
+
+/// `TABLE_DUMP_V2 / PEER_INDEX_TABLE` record body (RFC 6396 §4.3.1).
+@derive(Eq, Show)
+pub struct PeerIndexTable {
+    pub collector_bgp_id: Ipv4Addr
+    pub view_name: str
+    pub peers: Vec<PeerEntry>
+}
+
+/// Single RIB entry inside a `TABLE_DUMP_V2` RIB record (RFC 6396 §4.3.4 / RFC 8050 §4.2).
+@derive(Eq, Show)
+pub struct RibEntry {
+    pub peer_index: u16
+    pub originated_time: u32
+    pub path_id: Option<u32>
+    pub attributes: Vec<PathAttribute>
+}
+
+/// `TABLE_DUMP_V2` AFI/SAFI-specific RIB record (`RIB_IPV4_*` / `RIB_IPV6_*`).
+@derive(Eq, Show)
+pub struct RibAfiEntries {
+    pub subtype: TableDumpV2Subtype
+    pub sequence_number: u32
+    pub prefix: Prefix
+    pub entries: Vec<RibEntry>
+}
+
+/// `TABLE_DUMP_V2` `RIB_GENERIC` / `RIB_GENERIC_ADDPATH` record (RFC 6396 §4.3.3).
+@derive(Eq, Show)
+pub struct RibGenericEntries {
+    pub add_path: bool
+    pub sequence_number: u32
+    pub afi: Afi
+    pub safi: Safi
+    pub nlri: NlriPrefix
+    pub entries: Vec<RibEntry>
+}
+
+/// Decoded `TABLE_DUMP_V2` MRT body.
+@derive(Eq, Show)
+pub enum TableDumpV2Message {
+    PeerIndexTable(PeerIndexTable)
+    RibAfi(RibAfiEntries)
+    RibGeneric(RibGenericEntries)
+}
+
+/// Return the wire subtype code for a `TableDumpV2Message`.
+pub fn TableDumpV2Message.subtype(m: TableDumpV2Message) -> TableDumpV2Subtype {
+    match m {
+        .PeerIndexTable(_) => .PeerIndexTable,
+        .RibAfi(r) => r.subtype,
+        .RibGeneric(g) => if g.add_path { .RibGenericAddPath } else { .RibGeneric },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BGP4MP Types (RFC 6396 §4.4 & RFC 8050 §3)
+// ---------------------------------------------------------------------------
+
+/// BGP FSM states recorded in `BGP4MP_STATE_CHANGE*` (RFC 6396 §4.4.1 + Quagga extensions).
+@derive(Copy, Eq, Show)
+pub enum BgpState {
+    Idle
+    Connect
+    Active
+    OpenSent
+    OpenConfirm
+    Established
+    Clearing
+    Deleted
+}
+
+/// Decode a `BgpState` from its 16-bit wire state code (`1..=8`).
+@inline(always)
+pub fn BgpState.from_u16(raw: u16) -> BgpState fails { WireError } {
+    match raw {
+        1u16 => .Idle,
+        2u16 => .Connect,
+        3u16 => .Active,
+        4u16 => .OpenSent,
+        5u16 => .OpenConfirm,
+        6u16 => .Established,
+        7u16 => .Clearing,
+        8u16 => .Deleted,
+        _ => fail .InvalidBgpState { raw },
+    }
+}
+
+/// Encode a `BgpState` to its 16-bit wire code (`1..=8`).
+@inline(always)
+pub fn BgpState.to_u16(s: BgpState) -> u16 {
+    match s {
+        .Idle => 1u16,
+        .Connect => 2u16,
+        .Active => 3u16,
+        .OpenSent => 4u16,
+        .OpenConfirm => 5u16,
+        .Established => 6u16,
+        .Clearing => 7u16,
+        .Deleted => 8u16,
+    }
+}
+
+/// `BGP4MP` / `BGP4MP_ET` subtypes (RFC 6396 §4.4, RFC 8050 §3).
+@derive(Copy, Eq, Show)
+pub enum Bgp4MpSubtype {
+    StateChange
+    Message
+    MessageAs4
+    StateChangeAs4
+    MessageLocal
+    MessageAs4Local
+    MessageAddPath
+    MessageAs4AddPath
+    MessageLocalAddPath
+    MessageAs4LocalAddPath
+}
+
+/// Decode a `Bgp4MpSubtype` from its 16-bit wire subtype code.
+@inline(always)
+pub fn Bgp4MpSubtype.from_u16(mrt_type: u16, raw: u16) -> Bgp4MpSubtype fails { WireError } {
+    match raw {
+        0u16 => .StateChange,
+        1u16 => .Message,
+        4u16 => .MessageAs4,
+        5u16 => .StateChangeAs4,
+        6u16 => .MessageLocal,
+        7u16 => .MessageAs4Local,
+        8u16 => .MessageAddPath,
+        9u16 => .MessageAs4AddPath,
+        10u16 => .MessageLocalAddPath,
+        11u16 => .MessageAs4LocalAddPath,
+        _ => fail .InvalidMrtSubtype { mrt_type, subtype: raw },
+    }
+}
+
+/// Encode a `Bgp4MpSubtype` to its 16-bit wire code.
+@inline(always)
+pub fn Bgp4MpSubtype.to_u16(s: Bgp4MpSubtype) -> u16 {
+    match s {
+        .StateChange => 0u16,
+        .Message => 1u16,
+        .MessageAs4 => 4u16,
+        .StateChangeAs4 => 5u16,
+        .MessageLocal => 6u16,
+        .MessageAs4Local => 7u16,
+        .MessageAddPath => 8u16,
+        .MessageAs4AddPath => 9u16,
+        .MessageLocalAddPath => 10u16,
+        .MessageAs4LocalAddPath => 11u16,
+    }
+}
+
+/// ASN width implied by a `Bgp4MpSubtype`.
+@inline(always)
+pub fn Bgp4MpSubtype.asn_len(s: Bgp4MpSubtype) -> AsnLength {
+    match s {
+        .MessageAs4
+        | .StateChangeAs4
+        | .MessageAs4Local
+        | .MessageAs4AddPath
+        | .MessageAs4LocalAddPath => .Bits32,
+        .StateChange
+        | .Message
+        | .MessageLocal
+        | .MessageAddPath
+        | .MessageLocalAddPath => .Bits16,
+    }
+}
+
+/// True iff this `BGP4MP` subtype enables RFC 7911 ADD-PATH decoding for its embedded BGP message.
+@inline(always)
+pub fn Bgp4MpSubtype.is_add_path(s: Bgp4MpSubtype) -> bool {
+    match s {
+        .MessageAddPath
+        | .MessageAs4AddPath
+        | .MessageLocalAddPath
+        | .MessageAs4LocalAddPath => true,
+        _ => false,
+    }
+}
+
+/// True iff this `BGP4MP` subtype marks a locally originated message (`*_LOCAL*`).
+@inline(always)
+pub fn Bgp4MpSubtype.is_local(s: Bgp4MpSubtype) -> bool {
+    match s {
+        .MessageLocal
+        | .MessageAs4Local
+        | .MessageLocalAddPath
+        | .MessageAs4LocalAddPath => true,
+        _ => false,
+    }
+}
+
+/// `BGP4MP` / `BGP4MP_ET` FSM state-change record (`@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct Bgp4MpStateChange {
+    pub subtype: Bgp4MpSubtype
+    pub peer_as: u32
+    pub local_as: u32
+    pub interface_index: u16
+    pub peer_ip: IpAddr
+    pub local_ip: IpAddr
+    pub old_state: BgpState
+    pub new_state: BgpState
+}
+
+/// `BGP4MP` / `BGP4MP_ET` message record embedding a full `BgpMessage`.
+@derive(Eq, Show)
+pub struct Bgp4MpMessage {
+    pub subtype: Bgp4MpSubtype
+    pub peer_as: u32
+    pub local_as: u32
+    pub interface_index: u16
+    pub peer_ip: IpAddr
+    pub local_ip: IpAddr
+    pub message: BgpMessage
+}
+
+/// Decoded `BGP4MP` / `BGP4MP_ET` record body.
+@derive(Eq, Show)
+pub enum Bgp4MpBody {
+    StateChange(Bgp4MpStateChange)
+    Message(Bgp4MpMessage)
+}
+
+/// Return the wire subtype of a `Bgp4MpBody`.
+pub fn Bgp4MpBody.subtype(b: Bgp4MpBody) -> Bgp4MpSubtype {
+    match b {
+        .StateChange(sc) => sc.subtype,
+        .Message(msg) => msg.subtype,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Complete MRT Record
+// ---------------------------------------------------------------------------
+
+/// Decoded MRT message payload.
+@derive(Eq, Show)
+pub enum MrtBody {
+    TableDumpV2(TableDumpV2Message)
+    Bgp4Mp(Bgp4MpBody)
+    Raw { pub data: Vec<u8> }
+}
+
+/// Complete MRT record (Common/Extended Header + decoded body).
+@derive(Eq, Show)
+pub struct MrtRecord {
+    pub header: MrtHeader
+    pub body: MrtBody
+}
+
+// ---------------------------------------------------------------------------
+// TABLE_DUMP_V2 Decoding & Encoding
+// ---------------------------------------------------------------------------
+
+priv fn decode_peer_index_table(mut r: Reader) -> PeerIndexTable fails { WireError } {
+    let collector_bgp_id: Ipv4Addr = r.read_ipv4()?
+    let view_name_len: u16 = r.read_u16_be()?
+    let view_name: str = r.read_utf8(view_name_len.to_u64())?
+    let peer_count: u16 = r.read_u16_be()?
+    // Guard against malicious peer_count preallocation (min peer entry is 1 + 4 + 4 + 2 = 11 bytes).
+    let max_possible: u64 = r.remaining() / 11u64
+    let cap: u64 = if peer_count.to_u64() < max_possible { peer_count.to_u64() } else { max_possible }
+    let peers: Vec<PeerEntry> = Vec.with_capacity<PeerEntry>(cap)
+    let i: u16 = 0u16
+    while i < peer_count {
+        let peer_type: u8 = r.read_u8()?
+        let peer_bgp_id: Ipv4Addr = r.read_ipv4()?
+        let peer_ip: IpAddr = if (peer_type & PEER_TYPE_IPV6) != 0u8 {
+            .V6(r.read_ipv6()?)
+        } else {
+            .V4(r.read_ipv4()?)
+        }
+        let asn_len: AsnLength = if (peer_type & PEER_TYPE_AS32) != 0u8 { .Bits32 } else { .Bits16 }
+        let peer_asn: u32 = r.read_asn(asn_len)?
+        peers.push(PeerEntry { peer_type, peer_bgp_id, peer_ip, peer_asn })
+        i += 1u16
+    }
+    if !r.is_empty() {
+        fail .TrailingBytes { remaining: r.remaining() }
+    }
+    PeerIndexTable { collector_bgp_id, view_name, peers }
+}
+
+priv fn decode_rib_entries(
+    mut r: Reader,
+    entry_count: u16,
+    add_path: bool,
+    rib_ctx: RibAttrContext,
+) -> Vec<RibEntry> fails { WireError } {
+    let min_entry_size: u64 = if add_path { 12u64 } else { 8u64 }
+    let max_possible: u64 = r.remaining() / min_entry_size
+    let cap: u64 = if entry_count.to_u64() < max_possible { entry_count.to_u64() } else { max_possible }
+    let entries: Vec<RibEntry> = Vec.with_capacity<RibEntry>(cap)
+    let i: u16 = 0u16
+    while i < entry_count {
+        let peer_index: u16 = r.read_u16_be()?
+        let originated_time: u32 = r.read_u32_be()?
+        let path_id: Option<u32> = if add_path {
+            .Some(r.read_u32_be()?)
+        } else {
+            .None
+        }
+        let attr_len: u16 = r.read_u16_be()?
+        let attr_reader: Reader = r.sub_reader(attr_len.to_u64())?
+        let attributes: Vec<PathAttribute> = decode_path_attributes(
+            mut attr_reader,
+            .Bits32,
+            add_path,
+            rib_ctx,
+        )?
+        entries.push(RibEntry { peer_index, originated_time, path_id, attributes })
+        i += 1u16
+    }
+    if !r.is_empty() {
+        fail .TrailingBytes { remaining: r.remaining() }
+    }
+    entries
+}
+
+priv fn decode_table_dump_v2(subtype_raw: u16, mut r: Reader) -> TableDumpV2Message fails { WireError } {
+    let subtype: TableDumpV2Subtype = TableDumpV2Subtype.from_u16(subtype_raw)?
+    match subtype {
+        .PeerIndexTable => .PeerIndexTable(decode_peer_index_table(mut r)?),
+        .RibGeneric | .RibGenericAddPath => {
+            let add_path: bool = subtype.is_add_path()
+            let sequence_number: u32 = r.read_u32_be()?
+            let afi: Afi = Afi.from_u16_strict(r.read_u16_be()?)?
+            let safi: Safi = Safi.from_u8(r.read_u8()?)
+            let prefix: Prefix = r.read_prefix(afi, false)?
+            let nlri: NlriPrefix = NlriPrefix.plain(prefix)
+            let entry_count: u16 = r.read_u16_be()?
+            let rib_ctx: RibAttrContext = .Rib { afi, safi, prefix: nlri }
+            let entries: Vec<RibEntry> = decode_rib_entries(mut r, entry_count, add_path, rib_ctx)?
+            .RibGeneric(RibGenericEntries { add_path, sequence_number, afi, safi, nlri, entries })
+        },
+        _ => {
+            let pair: (Afi, Safi) = rib_subtype_afi_safi(subtype)?
+            let afi: Afi = pair.0
+            let safi: Safi = pair.1
+            let add_path: bool = subtype.is_add_path()
+            let sequence_number: u32 = r.read_u32_be()?
+            let prefix: Prefix = r.read_prefix(afi, false)?
+            let entry_count: u16 = r.read_u16_be()?
+            let rib_ctx: RibAttrContext = .Rib { afi, safi, prefix: NlriPrefix.plain(prefix) }
+            let entries: Vec<RibEntry> = decode_rib_entries(mut r, entry_count, add_path, rib_ctx)?
+            .RibAfi(RibAfiEntries { subtype, sequence_number, prefix, entries })
+        },
+    }
+}
+
+priv fn encode_rib_entries(
+    entries: [RibEntry],
+    add_path: bool,
+    rib_afi: Afi,
+    rib_safi: Safi,
+    rib_prefix: Prefix,
+    mut out: std.bytes.Bytes,
+) fails { WireError } {
+    if entries.len() > 65535u64 {
+        fail .ValueTooLarge { value: entries.len(), max: 65535u64 }
+    }
+    out.push_u16_be(entries.len().to_u16())
+    let i: u64 = 0u64
+    while i < entries.len() {
+        let entry: view RibEntry = entries[i]
+        out.push_u16_be(entry.peer_index)
+        out.push_u32_be(entry.originated_time)
+        match (add_path, entry.path_id) {
+            (true, .Some(pid)) => out.push_u32_be(pid),
+            (false, .None) => (),
+            _ => fail .InconsistentEncoding,
+        }
+        let attr_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+        let j: u64 = 0u64
+        while j < entry.attributes.len() {
+            let attr: view PathAttribute = entry.attributes[j]
+            // Use RFC 6396 §4.3.4 abbreviated MP_REACH_NLRI when the attribute matches this RIB's AFI/SAFI/prefix.
+            let abbrev: bool = match attr.value {
+                .MpReachNlri(mp) => mp.afi == rib_afi
+                    && mp.safi == rib_safi
+                    && mp.nlri.len() == 1u64
+                    && mp.nlri[0u64].prefix == rib_prefix
+                    && (mp.nlri[0u64].path_id is .None),
+                _ => false,
+            }
+            encode_path_attribute(attr, .Bits32, abbrev, mut attr_buf)?
+            j += 1u64
+        }
+        if attr_buf.len() > 65535u64 {
+            fail .ValueTooLarge { value: attr_buf.len(), max: 65535u64 }
+        }
+        out.push_u16_be(attr_buf.len().to_u16())
+        out.push_bytes(attr_buf.view_of())
+        i += 1u64
+    }
+}
+
+priv fn encode_table_dump_v2(msg: TableDumpV2Message, mut out: std.bytes.Bytes) fails { WireError } {
+    match msg {
+        .PeerIndexTable(pit) => {
+            encode_ipv4(pit.collector_bgp_id, mut out)
+            let vn_len: u64 = pit.view_name.len()
+            if vn_len > 65535u64 {
+                fail .ValueTooLarge { value: vn_len, max: 65535u64 }
+            }
+            out.push_u16_be(vn_len.to_u16())
+            out.push_str(pit.view_name)
+            if pit.peers.len() > 65535u64 {
+                fail .ValueTooLarge { value: pit.peers.len(), max: 65535u64 }
+            }
+            out.push_u16_be(pit.peers.len().to_u16())
+            let i: u64 = 0u64
+            while i < pit.peers.len() {
+                let peer: PeerEntry = pit.peers[i]
+                if peer.is_ipv6() != peer.peer_ip.is_v6() {
+                    fail .InconsistentEncoding
+                }
+                out.push_byte(peer.peer_type)
+                encode_ipv4(peer.peer_bgp_id, mut out)
+                encode_ip(peer.peer_ip, mut out)
+                let asn_len: AsnLength = if peer.is_asn32() { .Bits32 } else { .Bits16 }
+                encode_asn(peer.peer_asn, asn_len, mut out)?
+                i += 1u64
+            }
+        },
+        .RibAfi(rib) => {
+            let pair: (Afi, Safi) = rib_subtype_afi_safi(rib.subtype)?
+            if rib.prefix.afi() != pair.0 {
+                fail .InconsistentEncoding
+            }
+            out.push_u32_be(rib.sequence_number)
+            encode_prefix(rib.prefix, mut out)?
+            encode_rib_entries(
+                rib.entries.view_of(),
+                rib.subtype.is_add_path(),
+                pair.0,
+                pair.1,
+                rib.prefix,
+                mut out,
+            )?
+        },
+        .RibGeneric(rib) => {
+            if rib.nlri.prefix.afi() != rib.afi {
+                fail .InconsistentEncoding
+            }
+            out.push_u32_be(rib.sequence_number)
+            out.push_u16_be(rib.afi.to_u16())
+            out.push_byte(rib.safi.to_u8())
+            encode_prefix(rib.nlri.prefix, mut out)?
+            encode_rib_entries(
+                rib.entries.view_of(),
+                rib.add_path,
+                rib.afi,
+                rib.safi,
+                rib.nlri.prefix,
+                mut out,
+            )?
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BGP4MP / BGP4MP_ET Decoding & Encoding
+// ---------------------------------------------------------------------------
+
+priv fn decode_bgp4mp(mrt_type: u16, subtype_raw: u16, mut r: Reader) -> Bgp4MpBody fails { WireError } {
+    let subtype: Bgp4MpSubtype = Bgp4MpSubtype.from_u16(mrt_type, subtype_raw)?
+    let asn_len: AsnLength = subtype.asn_len()
+    let peer_as: u32 = r.read_asn(asn_len)?
+    let local_as: u32 = r.read_asn(asn_len)?
+    let interface_index: u16 = r.read_u16_be()?
+    let afi_raw: u16 = r.read_u16_be()?
+    let afi: Afi = match afi_raw {
+        1u16 => .Ipv4,
+        2u16 => .Ipv6,
+        _ => fail .InvalidAfi { raw: afi_raw },
+    }
+    let peer_ip: IpAddr = r.read_ip(afi)?
+    let local_ip: IpAddr = r.read_ip(afi)?
+
+    match subtype {
+        .StateChange | .StateChangeAs4 => {
+            let old_state: BgpState = BgpState.from_u16(r.read_u16_be()?)?
+            let new_state: BgpState = BgpState.from_u16(r.read_u16_be()?)?
+            if !r.is_empty() {
+                fail .TrailingBytes { remaining: r.remaining() }
+            }
+            .StateChange(Bgp4MpStateChange {
+                subtype,
+                peer_as,
+                local_as,
+                interface_index,
+                peer_ip,
+                local_ip,
+                old_state,
+                new_state,
+            })
+        },
+        _ => {
+            let message: BgpMessage = decode_bgp_message(mut r, asn_len, subtype.is_add_path())?
+            if !r.is_empty() {
+                fail .TrailingBytes { remaining: r.remaining() }
+            }
+            .Message(Bgp4MpMessage {
+                subtype,
+                peer_as,
+                local_as,
+                interface_index,
+                peer_ip,
+                local_ip,
+                message,
+            })
+        },
+    }
+}
+
+priv fn check_nlri_add_path(nlris: [NlriPrefix], expect_add_path: bool) fails { WireError } {
+    let i: u64 = 0u64
+    while i < nlris.len() {
+        let has_pid: bool = nlris[i].path_id.is_some()
+        if has_pid != expect_add_path {
+            fail .InconsistentEncoding
+        }
+        i += 1u64
+    }
+}
+
+priv fn check_bgp_msg_add_path(msg: BgpMessage, expect_add_path: bool) fails { WireError } {
+    if msg is .Update(upd) {
+        check_nlri_add_path(upd.withdrawn_routes.view_of(), expect_add_path)?
+        check_nlri_add_path(upd.nlri.view_of(), expect_add_path)?
+        let i: u64 = 0u64
+        while i < upd.attributes.len() {
+            match upd.attributes[i].value {
+                .MpReachNlri(mp) => check_nlri_add_path(mp.nlri.view_of(), expect_add_path)?,
+                .MpUnreachNlri(mp) => check_nlri_add_path(mp.withdrawn.view_of(), expect_add_path)?,
+                _ => (),
+            }
+            i += 1u64
+        }
+    }
+}
+
+priv fn encode_bgp4mp(body: Bgp4MpBody, mut out: std.bytes.Bytes) fails { WireError } {
+    match body {
+        .StateChange(sc) => {
+            if sc.peer_ip.afi() != sc.local_ip.afi() {
+                fail .InconsistentEncoding
+            }
+            let asn_len: AsnLength = sc.subtype.asn_len()
+            encode_asn(sc.peer_as, asn_len, mut out)?
+            encode_asn(sc.local_as, asn_len, mut out)?
+            out.push_u16_be(sc.interface_index)
+            out.push_u16_be(sc.peer_ip.afi().to_u16())
+            encode_ip(sc.peer_ip, mut out)
+            encode_ip(sc.local_ip, mut out)
+            out.push_u16_be(sc.old_state.to_u16())
+            out.push_u16_be(sc.new_state.to_u16())
+        },
+        .Message(msg) => {
+            if msg.peer_ip.afi() != msg.local_ip.afi() {
+                fail .InconsistentEncoding
+            }
+            check_bgp_msg_add_path(msg.message, msg.subtype.is_add_path())?
+            let asn_len: AsnLength = msg.subtype.asn_len()
+            encode_asn(msg.peer_as, asn_len, mut out)?
+            encode_asn(msg.local_as, asn_len, mut out)?
+            out.push_u16_be(msg.interface_index)
+            out.push_u16_be(msg.peer_ip.afi().to_u16())
+            encode_ip(msg.peer_ip, mut out)
+            encode_ip(msg.local_ip, mut out)
+            encode_bgp_message(msg.message, asn_len, mut out)?
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Complete MRT Record & Stream API
+// ---------------------------------------------------------------------------
+
+/// Decode one complete MRT record (Common/Extended Header + Body) from `r`.
+pub fn decode_mrt_record(mut r: Reader) -> MrtRecord fails { WireError } {
+    let header: MrtHeader = decode_mrt_header(mut r)?
+    let body_reader: Reader = r.sub_reader(header.body_length.to_u64())?
+    let body: MrtBody = match header.mrt_type {
+        .TableDumpV2 => .TableDumpV2(decode_table_dump_v2(header.subtype, mut body_reader)?),
+        .Bgp4Mp => .Bgp4Mp(decode_bgp4mp(16u16, header.subtype, mut body_reader)?),
+        .Bgp4MpEt => .Bgp4Mp(decode_bgp4mp(17u16, header.subtype, mut body_reader)?),
+        .Ospfv2 | .TableDump | .Isis | .IsisEt | .Ospfv3 | .Ospfv3Et => {
+            .Raw { data: body_reader.read_vec(header.body_length.to_u64())? }
+        },
+        .Other(raw) => fail .InvalidMrtType { raw },
+    }
+    MrtRecord { header, body }
+}
+
+/// Decode a concatenated stream of MRT records from `data` until exact EOF.
+pub fn decode_mrt_stream(data: [u8]) -> Vec<MrtRecord> fails { WireError } {
+    let r: Reader = Reader.new(data)
+    let out: Vec<MrtRecord> = []
+    while !r.is_empty() {
+        out.push(decode_mrt_record(mut r)?)
+    }
+    out
+}
+
+/// Encode a complete MRT record into `out`, automatically computing and patching the header length.
+pub fn encode_mrt_record(rec: MrtRecord, mut out: std.bytes.Bytes) fails { WireError } {
+    let body_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128u64)
+    let subtype: u16 = match rec.body {
+        .TableDumpV2(td) => {
+            if !(rec.header.mrt_type is .TableDumpV2) {
+                fail .InconsistentEncoding
+            }
+            encode_table_dump_v2(td, mut body_buf)?
+            td.subtype().to_u16()
+        },
+        .Bgp4Mp(mp) => {
+            if !(rec.header.mrt_type is .Bgp4Mp | .Bgp4MpEt) {
+                fail .InconsistentEncoding
+            }
+            encode_bgp4mp(mp, mut body_buf)?
+            mp.subtype().to_u16()
+        },
+        .Raw { data } => {
+            body_buf.push_bytes(data.view_of())
+            rec.header.subtype
+        },
+    }
+    if body_buf.len() > 0xFFFF_FFFFu64 {
+        fail .ValueTooLarge { value: body_buf.len(), max: 0xFFFF_FFFFu64 }
+    }
+    let wire_hdr: MrtHeader = MrtHeader {
+        timestamp: rec.header.timestamp,
+        microseconds: rec.header.microseconds,
+        mrt_type: rec.header.mrt_type,
+        subtype,
+        body_length: body_buf.len().to_u32(),
+    }
+    encode_mrt_header(wire_hdr, mut out)?
+    out.push_bytes(body_buf.view_of())
+}
+
+/// Encode a complete MRT record into a newly allocated `Vec<u8>`.
+pub fn encode_mrt_record_to_vec(rec: MrtRecord) -> Vec<u8> fails { WireError } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(160u64)
+    encode_mrt_record(rec, mut buf)?
+    std.bytes.Bytes.into_vec(move buf)
+}

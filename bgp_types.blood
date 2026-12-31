@@ -1,0 +1,689 @@
+/// BGP-4 wire constants, headers, OPEN capabilities (RFC 5492 / 4724 / 6793 / 7911 / 8950),
+/// AS_PATH segments, standard/extended/large communities (RFC 1997 / 4360 / 5668 / 8092),
+/// NOTIFICATION, and ROUTE_REFRESH data types.
+namespace bgp_mrt_wire
+
+// ---------------------------------------------------------------------------
+// Wire Constants
+// ---------------------------------------------------------------------------
+
+/// Fixed BGP-4 message header length in octets (16-byte marker + 2-byte length + 1-byte type).
+pub const BGP_HEADER_LEN: u64 = 19u64
+
+/// Standard RFC 4271 maximum BGP message length (4096 octets).
+pub const BGP_MAX_MESSAGE_LEN: u16 = 4096u16
+
+/// RFC 8654 maximum extended BGP message length (65535 octets).
+pub const BGP_EXTENDED_MAX_MESSAGE_LEN: u16 = 65535u16
+
+/// RFC 6793 transition 2-octet AS number (`AS_TRANS = 23456`).
+pub const AS_TRANS: u32 = 23456u32
+
+/// RFC 1997 well-known community `NO_EXPORT` (`0xFFFFFF01`).
+pub const COMMUNITY_NO_EXPORT: u32 = 0xFFFF_FF01u32
+
+/// RFC 1997 well-known community `NO_ADVERTISE` (`0xFFFFFF02`).
+pub const COMMUNITY_NO_ADVERTISE: u32 = 0xFFFF_FF02u32
+
+/// RFC 1997 well-known community `NO_EXPORT_SUBCONFED` (`0xFFFFFF03`).
+pub const COMMUNITY_NO_EXPORT_SUBCONFED: u32 = 0xFFFF_FF03u32
+
+/// Path Attribute flag bits (RFC 4271 §4.3).
+pub const ATTR_FLAG_OPTIONAL: u8 = 0x80u8
+pub const ATTR_FLAG_TRANSITIVE: u8 = 0x40u8
+pub const ATTR_FLAG_PARTIAL: u8 = 0x20u8
+pub const ATTR_FLAG_EXTENDED: u8 = 0x10u8
+
+/// Extended community subtype for Route Target (`0x02`, RFC 4360 §4).
+pub const EXT_COMM_SUBTYPE_ROUTE_TARGET: u8 = 0x02u8
+
+/// Extended community subtype for Route Origin (`0x03`, RFC 4360 §4).
+pub const EXT_COMM_SUBTYPE_ROUTE_ORIGIN: u8 = 0x03u8
+
+// ---------------------------------------------------------------------------
+// BGP-4 Header
+// ---------------------------------------------------------------------------
+
+/// BGP-4 message type codes (RFC 4271 §4.1, RFC 2918).
+@derive(Copy, Eq, Show)
+pub enum BgpMessageType {
+    Open
+    Update
+    Notification
+    KeepAlive
+    RouteRefresh
+}
+
+/// Decode a `BgpMessageType` from its 1-octet wire code (`1..=5`).
+@inline(always)
+pub fn BgpMessageType.from_u8(raw: u8) -> BgpMessageType fails { WireError } {
+    match raw {
+        1u8 => .Open,
+        2u8 => .Update,
+        3u8 => .Notification,
+        4u8 => .KeepAlive,
+        5u8 => .RouteRefresh,
+        _ => fail .InvalidBgpMessageType { raw },
+    }
+}
+
+/// Encode a `BgpMessageType` to its 1-octet wire code (`1..=5`).
+@inline(always)
+pub fn BgpMessageType.to_u8(t: BgpMessageType) -> u8 {
+    match t {
+        .Open => 1u8,
+        .Update => 2u8,
+        .Notification => 3u8,
+        .KeepAlive => 4u8,
+        .RouteRefresh => 5u8,
+    }
+}
+
+/// Decoded 19-byte BGP-4 message header (`@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct BgpHeader {
+    pub length: u16
+    pub msg_type: BgpMessageType
+}
+
+/// Body length in octets (`length - 19`).
+@inline(always)
+pub fn BgpHeader.body_len(h: BgpHeader) -> u64 {
+    h.length.to_u64() - BGP_HEADER_LEN
+}
+
+/// Decode and validate a 19-byte BGP-4 message header (zero heap allocations).
+///
+/// Validates:
+/// - All 16 marker octets equal `0xFF`
+/// - `length >= 19`
+/// - `msg_type` in `1..=5`
+/// - `OPEN` length `<= 4096` (RFC 8654) and `KEEPALIVE` length `== 19` (RFC 4271 §4.4)
+@inline
+@overflow(wrap)
+pub fn decode_bgp_header(mut r: Reader) -> BgpHeader fails { WireError } {
+    let at: u64 = r.pos()
+    if r.remaining() < BGP_HEADER_LEN {
+        fail .UnexpectedEof { offset: at, needed: BGP_HEADER_LEN }
+    }
+    let m0: u64 = r.read_u64_be()?
+    let m1: u64 = r.read_u64_be()?
+    if m0 != 0xFFFF_FFFF_FFFF_FFFFu64 || m1 != 0xFFFF_FFFF_FFFF_FFFFu64 {
+        fail .InvalidMarker { offset: at }
+    }
+    let length: u16 = r.read_u16_be()?
+    let raw_type: u8 = r.read_u8()?
+    if length < 19u16 {
+        fail .InvalidBgpLength { length }
+    }
+    let msg_type: BgpMessageType = BgpMessageType.from_u8(raw_type)?
+    match msg_type {
+        .Open => {
+            if length > BGP_MAX_MESSAGE_LEN {
+                fail .InvalidBgpLength { length }
+            }
+        },
+        .KeepAlive => {
+            if length != 19u16 {
+                fail .InvalidBgpLength { length }
+            }
+        },
+        .Update | .Notification | .RouteRefresh => (),
+    }
+    BgpHeader { length, msg_type }
+}
+
+/// Encode a 19-byte BGP-4 message header into `out`.
+pub fn encode_bgp_header(hdr: BgpHeader, mut out: std.bytes.Bytes) {
+    out.push_u64_be(0xFFFF_FFFF_FFFF_FFFFu64)
+    out.push_u64_be(0xFFFF_FFFF_FFFF_FFFFu64)
+    out.push_u16_be(hdr.length)
+    out.push_byte(hdr.msg_type.to_u8())
+}
+
+// ---------------------------------------------------------------------------
+// BGP OPEN Capabilities (RFC 5492)
+// ---------------------------------------------------------------------------
+
+/// RFC 7911 ADD-PATH send/receive capability mode.
+@derive(Copy, Eq, Show)
+pub enum AddPathMode {
+    Receive
+    Send
+    SendReceive
+}
+
+/// Decode `AddPathMode` from wire byte (`1=Receive`, `2=Send`, `3=SendReceive`).
+@inline(always)
+pub fn AddPathMode.from_u8(raw: u8) -> AddPathMode fails { WireError } {
+    match raw {
+        1u8 => .Receive,
+        2u8 => .Send,
+        3u8 => .SendReceive,
+        _ => fail .InvalidAddPathMode { raw },
+    }
+}
+
+/// Encode `AddPathMode` to wire byte (`1..=3`).
+@inline(always)
+pub fn AddPathMode.to_u8(m: AddPathMode) -> u8 {
+    match m {
+        .Receive => 1u8,
+        .Send => 2u8,
+        .SendReceive => 3u8,
+    }
+}
+
+/// Single `<AFI, SAFI, Send/Receive>` tuple inside an ADD-PATH capability (RFC 7911).
+@derive(Copy, Eq, Show)
+pub struct AddPathEntry {
+    pub afi: Afi
+    pub safi: Safi
+    pub mode: AddPathMode
+}
+
+/// Single `<NLRI AFI, NLRI SAFI, NextHop AFI>` entry inside Extended Next Hop capability (RFC 8950).
+@derive(Copy, Eq, Show)
+pub struct ExtendedNextHopEntry {
+    pub nlri_afi: Afi
+    pub nlri_safi: Safi
+    pub nexthop_afi: Afi
+}
+
+/// Single `<AFI, SAFI, Forwarding State>` entry inside Graceful Restart capability (RFC 4724).
+@derive(Copy, Eq, Show)
+pub struct GracefulRestartAf {
+    pub afi: Afi
+    pub safi: Safi
+    pub forwarding_state: bool
+}
+
+/// BGP OPEN Capabilities (RFC 5492).
+@derive(Eq, Show)
+pub enum Capability {
+    /// Code 1: Multiprotocol Extensions (RFC 4760).
+    Multiprotocol { pub afi: Afi, pub safi: Safi }
+    /// Code 2: Route Refresh (RFC 2918).
+    RouteRefresh
+    /// Code 5: Extended Next Hop Encoding (RFC 8950).
+    ExtendedNextHop { pub entries: Vec<ExtendedNextHopEntry> }
+    /// Code 6: BGP Extended Message (RFC 8654).
+    BgpExtendedMessage
+    /// Code 64: Graceful Restart (RFC 4724).
+    GracefulRestart {
+        pub restart_state: bool
+        pub restart_time: u16
+        pub address_families: Vec<GracefulRestartAf>
+    }
+    /// Code 65: Support for 4-Octet AS Number (RFC 6793).
+    FourOctetAs { pub asn: u32 }
+    /// Code 69: ADD-PATH (RFC 7911).
+    AddPath { pub entries: Vec<AddPathEntry> }
+    /// Code 70: Enhanced Route Refresh (RFC 7313).
+    EnhancedRouteRefresh
+    /// Any other capability code preserved verbatim.
+    Unknown { pub code: u8, pub data: Vec<u8> }
+}
+
+/// Return the 1-octet capability code for a `Capability`.
+pub fn Capability.code(c: Capability) -> u8 {
+    match c {
+        .Multiprotocol { .. } => 1u8,
+        .RouteRefresh => 2u8,
+        .ExtendedNextHop { .. } => 5u8,
+        .BgpExtendedMessage => 6u8,
+        .GracefulRestart { .. } => 64u8,
+        .FourOctetAs { .. } => 65u8,
+        .AddPath { .. } => 69u8,
+        .EnhancedRouteRefresh => 70u8,
+        .Unknown { code, .. } => code,
+    }
+}
+
+/// Optional Parameter inside a BGP OPEN message (RFC 4271 §4.2, RFC 5492).
+@derive(Eq, Show)
+pub enum OptParam {
+    /// Optional parameter type `2`: Capabilities list.
+    Capabilities { pub caps: Vec<Capability> }
+    /// Any other optional parameter type preserved verbatim.
+    Raw { pub param_type: u8, pub data: Vec<u8> }
+}
+
+/// BGP OPEN message (RFC 4271 §4.2, RFC 9072).
+@derive(Eq, Show)
+pub struct OpenMessage {
+    pub version: u8
+    pub my_as: u16
+    pub hold_time: u16
+    pub bgp_identifier: Ipv4Addr
+    pub extended_opt_params: bool
+    pub opt_params: Vec<OptParam>
+}
+
+/// Construct a BGP-4 (`version = 4`) OPEN message with standard optional parameter framing.
+pub fn OpenMessage.new(
+    my_as: u16,
+    hold_time: u16,
+    bgp_identifier: Ipv4Addr,
+    move opt_params: Vec<OptParam>,
+) -> OpenMessage {
+    OpenMessage {
+        version: 4u8,
+        my_as,
+        hold_time,
+        bgp_identifier,
+        extended_opt_params: false,
+        opt_params,
+    }
+}
+
+/// Extract the 4-octet ASN advertised in a `FourOctetAs` capability (code 65), or fall back to `my_as`.
+pub fn OpenMessage.effective_asn(msg: OpenMessage) -> u32 {
+    let i: u64 = 0u64
+    while i < msg.opt_params.len() {
+        if msg.opt_params[i] is .Capabilities { caps } {
+            let j: u64 = 0u64
+            while j < caps.len() {
+                if caps[j] is .FourOctetAs { asn } {
+                    return asn
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    msg.my_as.to_u32()
+}
+
+// ---------------------------------------------------------------------------
+// Origin, AS_PATH, Communities
+// ---------------------------------------------------------------------------
+
+/// `ORIGIN` path attribute values (RFC 4271 §5.1.1).
+@derive(Copy, Eq, Show)
+pub enum Origin {
+    Igp
+    Egp
+    Incomplete
+}
+
+/// Decode `Origin` from its wire byte (`0=IGP`, `1=EGP`, `2=INCOMPLETE`).
+@inline(always)
+pub fn Origin.from_u8(raw: u8) -> Origin fails { WireError } {
+    match raw {
+        0u8 => .Igp,
+        1u8 => .Egp,
+        2u8 => .Incomplete,
+        _ => fail .InvalidOrigin { raw },
+    }
+}
+
+/// Encode `Origin` to its wire byte (`0..=2`).
+@inline(always)
+pub fn Origin.to_u8(o: Origin) -> u8 {
+    match o {
+        .Igp => 0u8,
+        .Egp => 1u8,
+        .Incomplete => 2u8,
+    }
+}
+
+/// `AS_PATH` / `AS4_PATH` segment type (RFC 4271 §4.3, RFC 5065).
+@derive(Copy, Eq, Show)
+pub enum AsSegmentType {
+    /// Type 1: `AS_SET`
+    AsSet
+    /// Type 2: `AS_SEQUENCE`
+    AsSequence
+    /// Type 3: `AS_CONFED_SEQUENCE` (RFC 5065)
+    AsConfedSequence
+    /// Type 4: `AS_CONFED_SET` (RFC 5065)
+    AsConfedSet
+}
+
+/// Decode `AsSegmentType` from its 1-octet wire code (`1..=4`).
+@inline(always)
+pub fn AsSegmentType.from_u8(raw: u8) -> AsSegmentType fails { WireError } {
+    match raw {
+        1u8 => .AsSet,
+        2u8 => .AsSequence,
+        3u8 => .AsConfedSequence,
+        4u8 => .AsConfedSet,
+        _ => fail .InvalidAsPathSegmentType { raw },
+    }
+}
+
+/// Encode `AsSegmentType` to its 1-octet wire code (`1..=4`).
+@inline(always)
+pub fn AsSegmentType.to_u8(s: AsSegmentType) -> u8 {
+    match s {
+        .AsSet => 1u8,
+        .AsSequence => 2u8,
+        .AsConfedSequence => 3u8,
+        .AsConfedSet => 4u8,
+    }
+}
+
+/// Single `AS_PATH` or `AS4_PATH` segment containing 2-byte or 4-byte ASNs normalized to `u32`.
+@derive(Eq, Show)
+pub struct AsPathSegment {
+    pub seg_type: AsSegmentType
+    pub asns: Vec<u32>
+}
+
+/// Route hop length contributed by this segment per RFC 4271 / RFC 5065.
+pub fn AsPathSegment.route_len(seg: AsPathSegment) -> u64 {
+    match seg.seg_type {
+        .AsSequence => seg.asns.len(),
+        .AsSet => if seg.asns.is_empty() { 0u64 } else { 1u64 },
+        .AsConfedSequence | .AsConfedSet => 0u64,
+    }
+}
+
+/// Ordered sequence of `AS_PATH` / `AS4_PATH` segments.
+@derive(Eq, Show)
+pub struct AsPath {
+    pub segments: Vec<AsPathSegment>
+}
+
+/// Create an empty `AsPath`.
+pub fn AsPath.empty() -> AsPath {
+    AsPath { segments: [] }
+}
+
+/// Create a single-segment `AS_SEQUENCE` `AsPath`.
+pub fn AsPath.from_sequence(move asns: Vec<u32>) -> AsPath {
+    let seg: AsPathSegment = AsPathSegment { seg_type: .AsSequence, asns }
+    AsPath { segments: [seg] }
+}
+
+/// Total route length across all segments (ignoring confederation segments).
+pub fn AsPath.route_len(p: AsPath) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    while i < p.segments.len() {
+        total += p.segments[i].route_len()
+        i += 1u64
+    }
+    total
+}
+
+/// Return the originating ASN if the final segment is a non-empty `AS_SEQUENCE` (or 1-element `AS_SET`).
+pub fn AsPath.origin_asn(p: AsPath) -> Option<u32> {
+    let n: u64 = p.segments.len()
+    if n == 0u64 {
+        return .None
+    }
+    let last: view AsPathSegment = p.segments[n - 1u64]
+    let m: u64 = last.asns.len()
+    if m == 0u64 {
+        return .None
+    }
+    match last.seg_type {
+        .AsSequence => .Some(last.asns[m - 1u64]),
+        .AsSet => if m == 1u64 { .Some(last.asns[0u64]) } else { .None },
+        .AsConfedSequence | .AsConfedSet => .None,
+    }
+}
+
+/// Merge a 2-octet `AS_PATH` with a 4-octet `AS4_PATH` per RFC 6793 §4.2.3.
+///
+/// If `as_path.route_len() < as4_path.route_len()`, `as4_path` is ignored and `as_path` is returned.
+/// Otherwise the leading `as_path.route_len() - as4_path.route_len()` ASNs are taken from `as_path`
+/// and prepended to `as4_path`.
+pub fn AsPath.merge_as4_path(as_path: AsPath, as4_path: AsPath) -> AsPath {
+    let len2: u64 = as_path.route_len()
+    let len4: u64 = as4_path.route_len()
+    if len2 < len4 {
+        return as_path.clone()
+    }
+    let leading: u64 = len2 - len4
+    let merged: Vec<AsPathSegment> = []
+    let i: u64 = 0u64
+    while i < as_path.segments.len() {
+        let seg: view AsPathSegment = as_path.segments[i]
+        let rlen: u64 = seg.route_len()
+        if rlen == 0u64 {
+            // Confederation segments contribute 0 hops; keep when leading or adjacent.
+            merged.push(seg.to_owned())
+        } else if leading == 0u64 {
+            break
+        } else if rlen <= leading {
+            merged.push(seg.to_owned())
+            leading -= rlen
+        } else {
+            // Straddling AS_SEQUENCE: keep the first `leading` ASNs.
+            let prefix_asns: Vec<u32> = Vec.with_capacity<u32>(leading)
+            let j: u64 = 0u64
+            while j < leading {
+                prefix_asns.push(seg.asns[j])
+                j += 1u64
+            }
+            merged.push(AsPathSegment { seg_type: seg.seg_type, asns: prefix_asns })
+            leading = 0u64
+        }
+        i += 1u64
+    }
+    let k: u64 = 0u64
+    while k < as4_path.segments.len() {
+        let seg4: view AsPathSegment = as4_path.segments[k]
+        // Coalesce adjacent AS_SEQUENCE segments when boundary joins cleanly.
+        let mlen: u64 = merged.len()
+        if mlen > 0u64 && (merged[mlen - 1u64].seg_type is .AsSequence) && (seg4.seg_type is .AsSequence) {
+            let m: u64 = 0u64
+            while m < seg4.asns.len() {
+                merged[mlen - 1u64].asns.push(seg4.asns[m])
+                m += 1u64
+            }
+        } else {
+            merged.push(seg4.to_owned())
+        }
+        k += 1u64
+    }
+    AsPath { segments: merged }
+}
+
+/// RFC 1997 32-bit standard BGP Community (`@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub enum Community {
+    NoExport
+    NoAdvertise
+    NoExportSubConfed
+    Custom { pub asn: u16, pub value: u16 }
+}
+
+/// Decode a 32-bit big-endian community value into a `Community`.
+@inline(always)
+pub fn Community.from_u32(v: u32) -> Community {
+    if v == COMMUNITY_NO_EXPORT {
+        .NoExport
+    } else if v == COMMUNITY_NO_ADVERTISE {
+        .NoAdvertise
+    } else if v == COMMUNITY_NO_EXPORT_SUBCONFED {
+        .NoExportSubConfed
+    } else {
+        .Custom {
+            asn: ((v >> 16u32) & 0xFFFFu32).to_u16(),
+            value: (v & 0xFFFFu32).to_u16(),
+        }
+    }
+}
+
+/// Encode a `Community` to its 32-bit wire integer.
+@inline(always)
+pub fn Community.to_u32(c: Community) -> u32 {
+    match c {
+        .NoExport => COMMUNITY_NO_EXPORT,
+        .NoAdvertise => COMMUNITY_NO_ADVERTISE,
+        .NoExportSubConfed => COMMUNITY_NO_EXPORT_SUBCONFED,
+        .Custom { asn, value } => (asn.to_u32() << 16u32) | value.to_u32(),
+    }
+}
+
+/// Format a standard BGP community (`"no-export"`, `"no-advertise"`, `"no-export-sub-confed"`, or `"ASN:VAL"`).
+pub fn Community.format(c: Community) -> str {
+    match c {
+        .NoExport => "no-export",
+        .NoAdvertise => "no-advertise",
+        .NoExportSubConfed => "no-export-sub-confed",
+        .Custom { asn, value } => "$asn:$value",
+    }
+}
+
+/// RFC 4360 / RFC 5668 8-octet BGP Extended Community (`@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub enum ExtendedCommunity {
+    /// Type high `0x00` (transitive) or `0x40` (non-transitive): 2-octet AS specific.
+    TwoOctetAs { pub transitive: bool, pub subtype: u8, pub global_admin: u16, pub local_admin: u32 }
+    /// Type high `0x01` (transitive) or `0x41` (non-transitive): IPv4 address specific.
+    Ipv4Addr { pub transitive: bool, pub subtype: u8, pub global_admin: Ipv4Addr, pub local_admin: u16 }
+    /// Type high `0x02` (transitive) or `0x42` (non-transitive): 4-octet AS specific (RFC 5668).
+    FourOctetAs { pub transitive: bool, pub subtype: u8, pub global_admin: u32, pub local_admin: u16 }
+    /// Type high `0x03` (transitive) or `0x43` (non-transitive): Opaque (lower 48 bits in `value`).
+    Opaque { pub transitive: bool, pub subtype: u8, pub value: u64 }
+    /// Unrecognized or experimental 8-octet extended community preserved verbatim as big-endian `u64`.
+    Raw { pub raw: u64 }
+}
+
+/// Decode an 8-byte big-endian `u64` into an `ExtendedCommunity`.
+@inline
+pub fn ExtendedCommunity.from_u64(raw: u64) -> ExtendedCommunity {
+    let type_hi: u8 = ((raw >> 56u64) & 0xFFu64).to_u8()
+    let subtype: u8 = ((raw >> 48u64) & 0xFFu64).to_u8()
+    match type_hi {
+        0x00u8 => .TwoOctetAs {
+            transitive: true,
+            subtype,
+            global_admin: ((raw >> 32u64) & 0xFFFFu64).to_u16(),
+            local_admin: (raw & 0xFFFF_FFFFu64).to_u32(),
+        },
+        0x40u8 => .TwoOctetAs {
+            transitive: false,
+            subtype,
+            global_admin: ((raw >> 32u64) & 0xFFFFu64).to_u16(),
+            local_admin: (raw & 0xFFFF_FFFFu64).to_u32(),
+        },
+        0x01u8 => .Ipv4Addr {
+            transitive: true,
+            subtype,
+            global_admin: Ipv4Addr { bits: ((raw >> 16u64) & 0xFFFF_FFFFu64).to_u32() },
+            local_admin: (raw & 0xFFFFu64).to_u16(),
+        },
+        0x41u8 => .Ipv4Addr {
+            transitive: false,
+            subtype,
+            global_admin: Ipv4Addr { bits: ((raw >> 16u64) & 0xFFFF_FFFFu64).to_u32() },
+            local_admin: (raw & 0xFFFFu64).to_u16(),
+        },
+        0x02u8 => .FourOctetAs {
+            transitive: true,
+            subtype,
+            global_admin: ((raw >> 16u64) & 0xFFFF_FFFFu64).to_u32(),
+            local_admin: (raw & 0xFFFFu64).to_u16(),
+        },
+        0x42u8 => .FourOctetAs {
+            transitive: false,
+            subtype,
+            global_admin: ((raw >> 16u64) & 0xFFFF_FFFFu64).to_u32(),
+            local_admin: (raw & 0xFFFFu64).to_u16(),
+        },
+        0x03u8 => .Opaque {
+            transitive: true,
+            subtype,
+            value: raw & 0x0000_FFFF_FFFF_FFFFu64,
+        },
+        0x43u8 => .Opaque {
+            transitive: false,
+            subtype,
+            value: raw & 0x0000_FFFF_FFFF_FFFFu64,
+        },
+        _ => .Raw { raw },
+    }
+}
+
+/// Encode an `ExtendedCommunity` back into its 8-byte big-endian `u64` wire form.
+@inline
+pub fn ExtendedCommunity.to_u64(ec: ExtendedCommunity) -> u64 {
+    match ec {
+        .TwoOctetAs { transitive, subtype, global_admin, local_admin } => {
+            let th: u64 = if transitive { 0x00u64 } else { 0x40u64 }
+            (th << 56u64)
+                | (subtype.to_u64() << 48u64)
+                | (global_admin.to_u64() << 32u64)
+                | local_admin.to_u64()
+        },
+        .Ipv4Addr { transitive, subtype, global_admin, local_admin } => {
+            let th: u64 = if transitive { 0x01u64 } else { 0x41u64 }
+            (th << 56u64)
+                | (subtype.to_u64() << 48u64)
+                | (global_admin.bits.to_u64() << 16u64)
+                | local_admin.to_u64()
+        },
+        .FourOctetAs { transitive, subtype, global_admin, local_admin } => {
+            let th: u64 = if transitive { 0x02u64 } else { 0x42u64 }
+            (th << 56u64)
+                | (subtype.to_u64() << 48u64)
+                | (global_admin.to_u64() << 16u64)
+                | local_admin.to_u64()
+        },
+        .Opaque { transitive, subtype, value } => {
+            let th: u64 = if transitive { 0x03u64 } else { 0x43u64 }
+            (th << 56u64) | (subtype.to_u64() << 48u64) | (value & 0x0000_FFFF_FFFF_FFFFu64)
+        },
+        .Raw { raw } => raw,
+    }
+}
+
+/// True iff this extended community is a Route Target (`subtype == 0x02`) of a transitive AS/IPv4 type.
+pub fn ExtendedCommunity.is_route_target(ec: ExtendedCommunity) -> bool {
+    match ec {
+        .TwoOctetAs { transitive, subtype, .. } => transitive && subtype == EXT_COMM_SUBTYPE_ROUTE_TARGET,
+        .Ipv4Addr { transitive, subtype, .. } => transitive && subtype == EXT_COMM_SUBTYPE_ROUTE_TARGET,
+        .FourOctetAs { transitive, subtype, .. } => transitive && subtype == EXT_COMM_SUBTYPE_ROUTE_TARGET,
+        .Opaque { .. } | .Raw { .. } => false,
+    }
+}
+
+/// True iff this extended community is a Route Origin (`subtype == 0x03`) of a transitive AS/IPv4 type.
+pub fn ExtendedCommunity.is_route_origin(ec: ExtendedCommunity) -> bool {
+    match ec {
+        .TwoOctetAs { transitive, subtype, .. } => transitive && subtype == EXT_COMM_SUBTYPE_ROUTE_ORIGIN,
+        .Ipv4Addr { transitive, subtype, .. } => transitive && subtype == EXT_COMM_SUBTYPE_ROUTE_ORIGIN,
+        .FourOctetAs { transitive, subtype, .. } => transitive && subtype == EXT_COMM_SUBTYPE_ROUTE_ORIGIN,
+        .Opaque { .. } | .Raw { .. } => false,
+    }
+}
+
+/// RFC 8092 12-octet BGP Large Community (`global_admin:local_data_1:local_data_2`, `@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct LargeCommunity {
+    pub global_admin: u32
+    pub local_data_1: u32
+    pub local_data_2: u32
+}
+
+/// Format a Large Community as `"global_admin:local_data_1:local_data_2"`.
+pub fn LargeCommunity.format(lc: LargeCommunity) -> str {
+    "${lc.global_admin}:${lc.local_data_1}:${lc.local_data_2}"
+}
+
+// ---------------------------------------------------------------------------
+// NOTIFICATION & ROUTE_REFRESH
+// ---------------------------------------------------------------------------
+
+/// BGP NOTIFICATION message body (RFC 4271 §4.5).
+@derive(Eq, Show)
+pub struct NotificationMessage {
+    pub error_code: u8
+    pub error_subcode: u8
+    pub data: Vec<u8>
+}
+
+/// BGP ROUTE-REFRESH message body (RFC 2918 / RFC 7313).
+@derive(Eq, Show)
+pub struct RouteRefreshMessage {
+    pub afi: Afi
+    pub subtype: u8
+    pub safi: Safi
+    pub data: Vec<u8>
+}

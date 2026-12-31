@@ -1,0 +1,636 @@
+/// Network address, CIDR prefix, AFI/SAFI, ASN-width, and MP-BGP next-hop primitives.
+///
+/// All core types are compact `@derive(Copy, Eq, Show)` value types with zero heap allocation:
+/// - `Ipv4Addr` wraps a host-order `u32` (big-endian on the wire)
+/// - `Ipv6Addr` wraps `(hi: u64, lo: u64)` (big-endian on the wire)
+/// - `Ipv4Prefix`, `Ipv6Prefix`, `Prefix`, `NlriPrefix`, `NextHop` are all `Copy`
+namespace bgp_mrt_wire
+
+// ---------------------------------------------------------------------------
+// AFI / SAFI / ASN Width
+// ---------------------------------------------------------------------------
+
+/// Address Family Identifier (IANA Address Family Numbers).
+@derive(Copy, Eq, Show)
+pub enum Afi {
+    Ipv4
+    Ipv6
+    L2vpn
+    LinkState
+    Other(u16)
+}
+
+/// Decode an `Afi` from its 16-bit wire value (lossless for unknown codes).
+@inline(always)
+pub fn Afi.from_u16(raw: u16) -> Afi {
+    match raw {
+        1u16 => .Ipv4,
+        2u16 => .Ipv6,
+        25u16 => .L2vpn,
+        16388u16 => .LinkState,
+        other => .Other(other),
+    }
+}
+
+/// Decode a strictly known IP/BGP `Afi` (`1=IPv4`, `2=IPv6`, `25=L2VPN`, `16388=LinkState`).
+@inline(always)
+pub fn Afi.from_u16_strict(raw: u16) -> Afi fails { WireError } {
+    match raw {
+        1u16 => .Ipv4,
+        2u16 => .Ipv6,
+        25u16 => .L2vpn,
+        16388u16 => .LinkState,
+        _ => fail .InvalidAfi { raw },
+    }
+}
+
+/// Convert an `Afi` back to its 16-bit wire representation.
+@inline(always)
+pub fn Afi.to_u16(a: Afi) -> u16 {
+    match a {
+        .Ipv4 => 1u16,
+        .Ipv6 => 2u16,
+        .L2vpn => 25u16,
+        .LinkState => 16388u16,
+        .Other(v) => v,
+    }
+}
+
+/// Subsequent Address Family Identifier (RFC 4760 / IANA SAFI registry).
+@derive(Copy, Eq, Show)
+pub enum Safi {
+    Unicast
+    Multicast
+    UnicastMulticast
+    MplsLabel
+    Evpn
+    LinkState
+    LinkStateVpn
+    MplsVpn
+    MulticastVpn
+    FlowSpec
+    FlowSpecL3Vpn
+    Other(u8)
+}
+
+/// Decode a `Safi` from its 8-bit wire value (lossless for unknown codes).
+@inline(always)
+pub fn Safi.from_u8(raw: u8) -> Safi {
+    match raw {
+        1u8 => .Unicast,
+        2u8 => .Multicast,
+        3u8 => .UnicastMulticast,
+        4u8 => .MplsLabel,
+        70u8 => .Evpn,
+        71u8 => .LinkState,
+        72u8 => .LinkStateVpn,
+        128u8 => .MplsVpn,
+        129u8 => .MulticastVpn,
+        133u8 => .FlowSpec,
+        134u8 => .FlowSpecL3Vpn,
+        other => .Other(other),
+    }
+}
+
+/// Convert a `Safi` back to its 8-bit wire representation.
+@inline(always)
+pub fn Safi.to_u8(s: Safi) -> u8 {
+    match s {
+        .Unicast => 1u8,
+        .Multicast => 2u8,
+        .UnicastMulticast => 3u8,
+        .MplsLabel => 4u8,
+        .Evpn => 70u8,
+        .LinkState => 71u8,
+        .LinkStateVpn => 72u8,
+        .MplsVpn => 128u8,
+        .MulticastVpn => 129u8,
+        .FlowSpec => 133u8,
+        .FlowSpecL3Vpn => 134u8,
+        .Other(v) => v,
+    }
+}
+
+/// Wire width of Autonomous System Numbers in BGP `AS_PATH` / `AGGREGATOR` / `BGP4MP`.
+@derive(Copy, Eq, Show)
+pub enum AsnLength {
+    Bits16
+    Bits32
+}
+
+/// Byte width of an ASN (`2` for `Bits16`, `4` for `Bits32`).
+@inline(always)
+pub fn AsnLength.byte_len(l: AsnLength) -> u64 {
+    match l {
+        .Bits16 => 2u64,
+        .Bits32 => 4u64,
+    }
+}
+
+/// True iff this ASN encoding uses 4-octet (RFC 6793) AS numbers.
+@inline(always)
+pub fn AsnLength.is_four_byte(l: AsnLength) -> bool {
+    match l {
+        .Bits16 => false,
+        .Bits32 => true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IPv4 / IPv6 Addresses
+// ---------------------------------------------------------------------------
+
+/// Compact 4-byte IPv4 address (`a.b.c.d` stored as `(a << 24) | (b << 16) | (c << 8) | d`).
+@derive(Copy, Eq, Show)
+pub struct Ipv4Addr {
+    pub bits: u32
+}
+
+/// Construct an IPv4 address from its four octets.
+@inline(always)
+pub fn Ipv4Addr.new(a: u8, b: u8, c: u8, d: u8) -> Ipv4Addr {
+    let v: u32 = (a.to_u32() << 24u32) | (b.to_u32() << 16u32) | (c.to_u32() << 8u32) | d.to_u32()
+    Ipv4Addr { bits: v }
+}
+
+/// Construct an IPv4 address from a big-endian numeric `u32`.
+@inline(always)
+pub fn Ipv4Addr.from_u32(bits: u32) -> Ipv4Addr {
+    Ipv4Addr { bits }
+}
+
+/// Unspecified IPv4 address `0.0.0.0`.
+@inline(always)
+pub fn Ipv4Addr.unspecified() -> Ipv4Addr {
+    Ipv4Addr { bits: 0u32 }
+}
+
+/// Numeric `u32` value of an IPv4 address.
+@inline(always)
+pub fn Ipv4Addr.to_u32(ip: Ipv4Addr) -> u32 {
+    ip.bits
+}
+
+/// Extract the four octets of an IPv4 address in network byte order.
+@inline(always)
+pub fn Ipv4Addr.octets(ip: Ipv4Addr) -> [u8; 4] {
+    [
+        ((ip.bits >> 24u32) & 0xFFu32).to_u8(),
+        ((ip.bits >> 16u32) & 0xFFu32).to_u8(),
+        ((ip.bits >> 8u32) & 0xFFu32).to_u8(),
+        (ip.bits & 0xFFu32).to_u8(),
+    ]
+}
+
+/// True iff this address is `0.0.0.0`.
+@inline(always)
+pub fn Ipv4Addr.is_unspecified(ip: Ipv4Addr) -> bool {
+    ip.bits == 0u32
+}
+
+/// Format an IPv4 address as dotted-decimal ASCII into `out`.
+pub fn Ipv4Addr.format_into(ip: Ipv4Addr, mut out: std.bytes.Bytes) {
+    let o: [u8; 4] = ip.octets()
+    out.push_u64(o[0u64].to_u64())
+    out.push_byte(0x2Eu8) // '.'
+    out.push_u64(o[1u64].to_u64())
+    out.push_byte(0x2Eu8)
+    out.push_u64(o[2u64].to_u64())
+    out.push_byte(0x2Eu8)
+    out.push_u64(o[3u64].to_u64())
+}
+
+/// Format an IPv4 address as dotted-decimal text (e.g. `"192.0.2.1"`).
+pub fn Ipv4Addr.format(ip: Ipv4Addr) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
+    ip.format_into(mut buf)
+    buf.into_str_lossy()
+}
+
+/// Compact 16-byte IPv6 address stored as two 64-bit network-order halves `(hi, lo)`.
+@derive(Copy, Eq, Show)
+pub struct Ipv6Addr {
+    pub hi: u64
+    pub lo: u64
+}
+
+/// Construct an IPv6 address from its high and low 64-bit network-order halves.
+@inline(always)
+pub fn Ipv6Addr.from_u64s(hi: u64, lo: u64) -> Ipv6Addr {
+    Ipv6Addr { hi, lo }
+}
+
+/// Construct an IPv6 address from eight 16-bit big-endian segments.
+@inline(always)
+pub fn Ipv6Addr.from_segments(
+    s0: u16,
+    s1: u16,
+    s2: u16,
+    s3: u16,
+    s4: u16,
+    s5: u16,
+    s6: u16,
+    s7: u16,
+) -> Ipv6Addr {
+    let hi: u64 = (s0.to_u64() << 48u64)
+        | (s1.to_u64() << 32u64)
+        | (s2.to_u64() << 16u64)
+        | s3.to_u64()
+    let lo: u64 = (s4.to_u64() << 48u64)
+        | (s5.to_u64() << 32u64)
+        | (s6.to_u64() << 16u64)
+        | s7.to_u64()
+    Ipv6Addr { hi, lo }
+}
+
+/// Unspecified IPv6 address `::`.
+@inline(always)
+pub fn Ipv6Addr.unspecified() -> Ipv6Addr {
+    Ipv6Addr { hi: 0u64, lo: 0u64 }
+}
+
+/// Extract the eight 16-bit segments of an IPv6 address.
+@inline(always)
+pub fn Ipv6Addr.segments(ip: Ipv6Addr) -> [u16; 8] {
+    [
+        ((ip.hi >> 48u64) & 0xFFFFu64).to_u16(),
+        ((ip.hi >> 32u64) & 0xFFFFu64).to_u16(),
+        ((ip.hi >> 16u64) & 0xFFFFu64).to_u16(),
+        (ip.hi & 0xFFFFu64).to_u16(),
+        ((ip.lo >> 48u64) & 0xFFFFu64).to_u16(),
+        ((ip.lo >> 32u64) & 0xFFFFu64).to_u16(),
+        ((ip.lo >> 16u64) & 0xFFFFu64).to_u16(),
+        (ip.lo & 0xFFFFu64).to_u16(),
+    ]
+}
+
+/// Extract the 16 octets of an IPv6 address in network byte order.
+@inline(always)
+pub fn Ipv6Addr.octets(ip: Ipv6Addr) -> [u8; 16] {
+    [
+        ((ip.hi >> 56u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 48u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 40u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 32u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 24u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 16u64) & 0xFFu64).to_u8(),
+        ((ip.hi >> 8u64) & 0xFFu64).to_u8(),
+        (ip.hi & 0xFFu64).to_u8(),
+        ((ip.lo >> 56u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 48u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 40u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 32u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 24u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 16u64) & 0xFFu64).to_u8(),
+        ((ip.lo >> 8u64) & 0xFFu64).to_u8(),
+        (ip.lo & 0xFFu64).to_u8(),
+    ]
+}
+
+/// True iff this IPv6 address is unicast link-local (`fe80::/10`).
+@inline(always)
+pub fn Ipv6Addr.is_link_local(ip: Ipv6Addr) -> bool {
+    (ip.hi >> 54u64) == 0x3FAu64
+}
+
+priv fn push_hex_u16(mut out: std.bytes.Bytes, v: u16) {
+    if v == 0u16 {
+        out.push_byte(0x30u8)
+        return
+    }
+    let started: bool = false
+    let shift: u32 = 12u32
+    loop {
+        let nib: u8 = ((v.to_u32() >> shift) & 0xFu32).to_u8()
+        if nib != 0u8 || started {
+            started = true
+            let ch: u8 = if nib < 10u8 { 0x30u8 + nib } else { 0x57u8 + nib }
+            out.push_byte(ch)
+        }
+        if shift == 0u32 { break }
+        shift -= 4u32
+    }
+}
+
+/// Format an IPv6 address in RFC 5952 canonical compressed lowercase hexadecimal into `out`.
+pub fn Ipv6Addr.format_into(ip: Ipv6Addr, mut out: std.bytes.Bytes) {
+    let segs: [u16; 8] = ip.segments()
+    // RFC 5952 §4.2: find the longest run of >= 2 consecutive 0-valued 16-bit fields (leftmost wins ties).
+    let best_start: u64 = 8u64
+    let best_len: u64 = 0u64
+    let cur_start: u64 = 0u64
+    let cur_len: u64 = 0u64
+    let i: u64 = 0u64
+    while i < 8u64 {
+        if segs[i] == 0u16 {
+            if cur_len == 0u64 {
+                cur_start = i
+            }
+            cur_len += 1u64
+            if cur_len >= 2u64 && cur_len > best_len {
+                best_start = cur_start
+                best_len = cur_len
+            }
+        } else {
+            cur_len = 0u64
+        }
+        i += 1u64
+    }
+
+    let j: u64 = 0u64
+    while j < 8u64 {
+        if best_len >= 2u64 && j == best_start {
+            out.push_byte(0x3Au8) // ':'
+            out.push_byte(0x3Au8) // ':'
+            j += best_len
+            continue
+        }
+        if j > 0u64 && !(best_len >= 2u64 && j == best_start + best_len) {
+            out.push_byte(0x3Au8)
+        }
+        push_hex_u16(mut out, segs[j])
+        j += 1u64
+    }
+}
+
+/// Format an IPv6 address in RFC 5952 canonical notation (e.g. `"2001:db8::1"`).
+pub fn Ipv6Addr.format(ip: Ipv6Addr) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(40u64)
+    ip.format_into(mut buf)
+    buf.into_str_lossy()
+}
+
+/// IPv4 or IPv6 network address.
+@derive(Copy, Eq, Show)
+pub enum IpAddr {
+    V4(Ipv4Addr)
+    V6(Ipv6Addr)
+}
+
+/// Return the `Afi` corresponding to this IP address.
+@inline(always)
+pub fn IpAddr.afi(ip: IpAddr) -> Afi {
+    match ip {
+        .V4(_) => .Ipv4,
+        .V6(_) => .Ipv6,
+    }
+}
+
+/// True iff this address is IPv6.
+@inline(always)
+pub fn IpAddr.is_v6(ip: IpAddr) -> bool {
+    match ip {
+        .V4(_) => false,
+        .V6(_) => true,
+    }
+}
+
+/// Format an IP address into `out`.
+pub fn IpAddr.format_into(ip: IpAddr, mut out: std.bytes.Bytes) {
+    match ip {
+        .V4(v4) => v4.format_into(mut out),
+        .V6(v6) => v6.format_into(mut out),
+    }
+}
+
+/// Format an IP address as canonical text.
+pub fn IpAddr.format(ip: IpAddr) -> str {
+    match ip {
+        .V4(v4) => v4.format(),
+        .V6(v6) => v6.format(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// IPv4 / IPv6 Prefixes and NLRI Prefixes
+// ---------------------------------------------------------------------------
+
+/// Compute the 32-bit network mask for an IPv4 prefix length `0..=32` without shift overflow.
+@inline(always)
+pub fn ipv4_mask(bit_len: u8) -> u32 {
+    if bit_len == 0u8 {
+        0u32
+    } else if bit_len >= 32u8 {
+        0xFFFF_FFFFu32
+    } else {
+        0xFFFF_FFFFu32 << (32u32 - bit_len.to_u32())
+    }
+}
+
+/// Compute the `(hi_mask, lo_mask)` pair for an IPv6 prefix length `0..=128` without shift overflow.
+@inline(always)
+pub fn ipv6_mask(bit_len: u8) -> (u64, u64) {
+    let hi: u64 = if bit_len == 0u8 {
+        0u64
+    } else if bit_len >= 64u8 {
+        0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        0xFFFF_FFFF_FFFF_FFFFu64 << (64u64 - bit_len.to_u64())
+    }
+    let lo: u64 = if bit_len <= 64u8 {
+        0u64
+    } else if bit_len >= 128u8 {
+        0xFFFF_FFFF_FFFF_FFFFu64
+    } else {
+        0xFFFF_FFFF_FFFF_FFFFu64 << (128u64 - bit_len.to_u64())
+    }
+    (hi, lo)
+}
+
+/// IPv4 CIDR prefix (`0..=32`).
+@derive(Copy, Eq, Show)
+pub struct Ipv4Prefix {
+    pub addr: Ipv4Addr
+    pub len: u8
+}
+
+/// Validate and construct an IPv4 prefix (`len <= 32`).
+@inline(always)
+pub fn Ipv4Prefix.new(addr: Ipv4Addr, len: u8) -> Ipv4Prefix fails { WireError } {
+    if len > 32u8 {
+        fail .InvalidPrefixLength { afi: 1u16, bit_len: len }
+    }
+    Ipv4Prefix { addr, len }
+}
+
+/// Minimal number of wire prefix octets (`ceil(len / 8)`).
+@inline(always)
+pub fn Ipv4Prefix.wire_octet_len(p: Ipv4Prefix) -> u64 {
+    (p.len.to_u64() + 7u64) >> 3u64
+}
+
+/// True iff all host bits after `p.len` are zero.
+@inline(always)
+pub fn Ipv4Prefix.has_clean_host_bits(p: Ipv4Prefix) -> bool {
+    let mask: u32 = ipv4_mask(p.len)
+    (p.addr.bits & mask) == p.addr.bits
+}
+
+/// Return the canonical network prefix with all host bits zeroed.
+@inline(always)
+pub fn Ipv4Prefix.masked(p: Ipv4Prefix) -> Ipv4Prefix {
+    Ipv4Prefix { addr: Ipv4Addr { bits: p.addr.bits & ipv4_mask(p.len) }, len: p.len }
+}
+
+/// Format an IPv4 prefix in canonical CIDR notation (e.g. `"192.0.2.0/24"`).
+pub fn Ipv4Prefix.format_cidr(p: Ipv4Prefix) -> str {
+    let m: Ipv4Prefix = p.masked()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(20u64)
+    m.addr.format_into(mut buf)
+    buf.push_byte(0x2Fu8) // '/'
+    buf.push_u64(m.len.to_u64())
+    buf.into_str_lossy()
+}
+
+/// IPv6 CIDR prefix (`0..=128`).
+@derive(Copy, Eq, Show)
+pub struct Ipv6Prefix {
+    pub addr: Ipv6Addr
+    pub len: u8
+}
+
+/// Validate and construct an IPv6 prefix (`len <= 128`).
+@inline(always)
+pub fn Ipv6Prefix.new(addr: Ipv6Addr, len: u8) -> Ipv6Prefix fails { WireError } {
+    if len > 128u8 {
+        fail .InvalidPrefixLength { afi: 2u16, bit_len: len }
+    }
+    Ipv6Prefix { addr, len }
+}
+
+/// Minimal number of wire prefix octets (`ceil(len / 8)`).
+@inline(always)
+pub fn Ipv6Prefix.wire_octet_len(p: Ipv6Prefix) -> u64 {
+    (p.len.to_u64() + 7u64) >> 3u64
+}
+
+/// True iff all host bits after `p.len` are zero.
+@inline(always)
+pub fn Ipv6Prefix.has_clean_host_bits(p: Ipv6Prefix) -> bool {
+    let masks: (u64, u64) = ipv6_mask(p.len)
+    ((p.addr.hi & masks.0) == p.addr.hi) && ((p.addr.lo & masks.1) == p.addr.lo)
+}
+
+/// Return the canonical network prefix with all host bits zeroed.
+@inline(always)
+pub fn Ipv6Prefix.masked(p: Ipv6Prefix) -> Ipv6Prefix {
+    let masks: (u64, u64) = ipv6_mask(p.len)
+    Ipv6Prefix {
+        addr: Ipv6Addr { hi: p.addr.hi & masks.0, lo: p.addr.lo & masks.1 },
+        len: p.len,
+    }
+}
+
+/// Format an IPv6 prefix in canonical RFC 5952 CIDR notation (e.g. `"2001:db8::/32"`).
+pub fn Ipv6Prefix.format_cidr(p: Ipv6Prefix) -> str {
+    let m: Ipv6Prefix = p.masked()
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(48u64)
+    m.addr.format_into(mut buf)
+    buf.push_byte(0x2Fu8) // '/'
+    buf.push_u64(m.len.to_u64())
+    buf.into_str_lossy()
+}
+
+/// IPv4 or IPv6 CIDR prefix (`@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub enum Prefix {
+    V4(Ipv4Prefix)
+    V6(Ipv6Prefix)
+}
+
+/// Return the `Afi` of this prefix.
+@inline(always)
+pub fn Prefix.afi(p: Prefix) -> Afi {
+    match p {
+        .V4(_) => .Ipv4,
+        .V6(_) => .Ipv6,
+    }
+}
+
+/// Return the bit length (`0..=32` or `0..=128`) of this prefix.
+@inline(always)
+pub fn Prefix.bit_len(p: Prefix) -> u8 {
+    match p {
+        .V4(v4) => v4.len,
+        .V6(v6) => v6.len,
+    }
+}
+
+/// Return true iff all host bits beyond `bit_len` are zero.
+@inline(always)
+pub fn Prefix.has_clean_host_bits(p: Prefix) -> bool {
+    match p {
+        .V4(v4) => v4.has_clean_host_bits(),
+        .V6(v6) => v6.has_clean_host_bits(),
+    }
+}
+
+/// Return this prefix with host bits zeroed.
+@inline(always)
+pub fn Prefix.masked(p: Prefix) -> Prefix {
+    match p {
+        .V4(v4) => .V4(v4.masked()),
+        .V6(v6) => .V6(v6.masked()),
+    }
+}
+
+/// Format this prefix in canonical CIDR notation.
+pub fn Prefix.format_cidr(p: Prefix) -> str {
+    match p {
+        .V4(v4) => v4.format_cidr(),
+        .V6(v6) => v6.format_cidr(),
+    }
+}
+
+/// NLRI prefix carrying an optional RFC 7911 ADD-PATH 32-bit Path Identifier.
+@derive(Copy, Eq, Show)
+pub struct NlriPrefix {
+    pub prefix: Prefix
+    pub path_id: Option<u32>
+}
+
+/// Construct a plain NLRI prefix without ADD-PATH.
+@inline(always)
+pub fn NlriPrefix.plain(prefix: Prefix) -> NlriPrefix {
+    NlriPrefix { prefix, path_id: .None }
+}
+
+/// Construct an ADD-PATH NLRI prefix with a 32-bit `path_id`.
+@inline(always)
+pub fn NlriPrefix.with_path_id(prefix: Prefix, path_id: u32) -> NlriPrefix {
+    NlriPrefix { prefix, path_id: .Some(path_id) }
+}
+
+// ---------------------------------------------------------------------------
+// MP_REACH_NLRI Next-Hop Address
+// ---------------------------------------------------------------------------
+
+/// Next-hop encoding carried in `MP_REACH_NLRI` (RFC 4760 / RFC 2545 / RFC 8950).
+@derive(Copy, Eq, Show)
+pub enum NextHop {
+    /// 0-byte next hop (e.g. FlowSpec or absent).
+    None
+    /// 4-byte IPv4 next hop.
+    Ipv4(Ipv4Addr)
+    /// 16-byte global or single IPv6 next hop.
+    Ipv6(Ipv6Addr)
+    /// 32-byte RFC 2545 IPv6 global + link-local next-hop pair.
+    Ipv6LinkLocal { pub global: Ipv6Addr, pub link_local: Ipv6Addr }
+    /// 24-byte RFC 8950 VPN-IPv6 next hop (8-byte RD + 16-byte IPv6).
+    VpnIpv6 { pub rd: u64, pub global: Ipv6Addr }
+    /// 48-byte RFC 8950 VPN-IPv6 global + link-local next-hop pair.
+    VpnIpv6LinkLocal { pub rd1: u64, pub global: Ipv6Addr, pub rd2: u64, pub link_local: Ipv6Addr }
+}
+
+/// Wire octet length of a `NextHop` encoding.
+@inline(always)
+pub fn NextHop.wire_len(nh: NextHop) -> u8 {
+    match nh {
+        .None => 0u8,
+        .Ipv4(_) => 4u8,
+        .Ipv6(_) => 16u8,
+        .Ipv6LinkLocal { .. } => 32u8,
+        .VpnIpv6 { .. } => 24u8,
+        .VpnIpv6LinkLocal { .. } => 48u8,
+    }
+}

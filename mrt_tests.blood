@@ -1,0 +1,607 @@
+/// Unit tests for MRT (RFC 6396 / RFC 8050) headers, `TABLE_DUMP_V2`, `BGP4MP`, `BGP4MP_ET`,
+/// abbreviated vs full `MP_REACH_NLRI` in RIB entries, multi-record streams, and encoder guards.
+namespace bgp_mrt_wire
+
+priv fn mrt_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "mrt_header_standard_and_extended_timestamp" {
+    let std_hdr: MrtHeader = MrtHeader {
+        timestamp: 1704067200u32,
+        microseconds: .None,
+        mrt_type: .Bgp4Mp,
+        subtype: 4u16,
+        body_length: 64u32,
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_mrt_header(std_hdr, mut buf)?
+    assert buf.len() == 12u64
+    let r1: Reader = Reader.new(buf.view_of())
+    assert decode_mrt_header(mut r1)? == std_hdr
+    assert r1.is_empty()
+
+    // Extended Timestamp BGP4MP_ET: wire length = body_length + 4
+    let et_hdr: MrtHeader = MrtHeader {
+        timestamp: 1704067201u32,
+        microseconds: .Some(500123u32),
+        mrt_type: .Bgp4MpEt,
+        subtype: 4u16,
+        body_length: 10u32,
+    }
+    let et_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_mrt_header(et_hdr, mut et_buf)?
+    assert et_buf.len() == 16u64
+    // Bytes 8..12 must hold 10 + 4 = 14
+    assert std.bytes.load_u32_be(et_buf.view_of(), 8u64) == 14u32
+    assert std.bytes.load_u32_be(et_buf.view_of(), 12u64) == 500123u32
+    let r2: Reader = Reader.new(et_buf.view_of())
+    assert decode_mrt_header(mut r2)? == et_hdr
+
+    // ET header with wire length < 4 must fail
+    let bad_et: [u8; 12] = [0x65u8, 0x92u8, 0x00u8, 0x00u8, 0x00u8, 17u8, 0x00u8, 4u8, 0u8, 0u8, 0u8, 3u8]
+    let r3: Reader = Reader.new(bad_et)
+    let got_bad: bool = try {
+        let _ = decode_mrt_header(mut r3)?
+        false
+    } catch {
+        WireError.InvalidMrtLength { length: 3u32 } => true,
+        _ => ?,
+    }
+    assert got_bad
+}
+
+test "mrt_table_dump_v2_peer_index_table_roundtrip" {
+    let peers: Vec<PeerEntry> = [
+        PeerEntry.new(Ipv4Addr.new(10u8, 0u8, 0u8, 1u8), .V4(Ipv4Addr.new(192u8, 0u8, 2u8, 1u8)), 64512u32, .Bits16),
+        PeerEntry.new(Ipv4Addr.new(10u8, 0u8, 0u8, 2u8), .V4(Ipv4Addr.new(192u8, 0u8, 2u8, 2u8)), 396982u32, .Bits32),
+        PeerEntry.new(
+            Ipv4Addr.new(10u8, 0u8, 0u8, 3u8),
+            .V6(Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16)),
+            65001u32,
+            .Bits16,
+        ),
+        PeerEntry.new(
+            Ipv4Addr.new(10u8, 0u8, 0u8, 4u8),
+            .V6(Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 2u16)),
+            4200000004u32,
+            .Bits32,
+        ),
+    ]
+    let rec: MrtRecord = MrtRecord {
+        header: MrtHeader {
+            timestamp: 1700000000u32,
+            microseconds: .None,
+            mrt_type: .TableDumpV2,
+            subtype: 1u16,
+            body_length: 0u32,
+        },
+        body: .TableDumpV2(.PeerIndexTable(PeerIndexTable {
+            collector_bgp_id: Ipv4Addr.new(198u8, 51u8, 100u8, 254u8),
+            view_name: "rrc00-global",
+            peers: move peers,
+        })),
+    }
+    let wire: Vec<u8> = encode_mrt_record_to_vec(rec)?
+    let r: Reader = Reader.new(wire.view_of())
+    let dec: MrtRecord = decode_mrt_record(mut r)?
+    assert r.is_empty()
+    assert dec.header.body_length == (wire.len() - 12u64).to_u32()
+    assert dec.body is .TableDumpV2(.PeerIndexTable(_))
+    if dec.body is .TableDumpV2(.PeerIndexTable(pit)) {
+        assert pit.view_name == "rrc00-global"
+        assert pit.peers.len() == 4u64
+        assert !pit.peers[0u64].is_ipv6() && !pit.peers[0u64].is_asn32()
+        assert !pit.peers[1u64].is_ipv6() && pit.peers[1u64].is_asn32()
+        assert pit.peers[2u64].is_ipv6() && !pit.peers[2u64].is_asn32()
+        assert pit.peers[3u64].is_ipv6() && pit.peers[3u64].is_asn32()
+        assert pit.peers[3u64].peer_asn == 4200000004u32
+    }
+}
+
+test "mrt_table_dump_v2_rib_ipv4_and_ipv6_abbreviated_mp_reach" {
+    let p4: Prefix = .V4(Ipv4Prefix.new(Ipv4Addr.new(1u8, 1u8, 1u8, 0u8), 24u8)?)
+    let rib4: MrtRecord = MrtRecord {
+        header: MrtHeader {
+            timestamp: 1700000001u32,
+            microseconds: .None,
+            mrt_type: .TableDumpV2,
+            subtype: 2u16,
+            body_length: 0u32,
+        },
+        body: .TableDumpV2(.RibAfi(RibAfiEntries {
+            subtype: .RibIpv4Unicast,
+            sequence_number: 10u32,
+            prefix: p4,
+            entries: [
+                RibEntry {
+                    peer_index: 0u16,
+                    originated_time: 1699999000u32,
+                    path_id: .None,
+                    attributes: [
+                        PathAttribute.from_value(.Origin(.Igp)),
+                        PathAttribute.from_value(.AsPath(AsPath.from_sequence([3356u32, 13335u32]))),
+                        PathAttribute.from_value(.NextHop(Ipv4Addr.new(4u8, 68u8, 4u8, 1u8))),
+                        PathAttribute.from_value(.MultiExitDisc(10u32)),
+                        PathAttribute.from_value(.Communities([.Custom { asn: 3356u16, value: 3u16 }])),
+                    ],
+                },
+            ],
+        })),
+    }
+
+    let p6: Prefix = .V6(Ipv6Prefix.new(Ipv6Addr.from_segments(0x2606u16, 0x4700u16, 0x4700u16, 0u16, 0u16, 0u16, 0u16, 0u16), 48u8)?)
+    let rib6: MrtRecord = MrtRecord {
+        header: MrtHeader {
+            timestamp: 1700000002u32,
+            microseconds: .None,
+            mrt_type: .TableDumpV2,
+            subtype: 4u16,
+            body_length: 0u32,
+        },
+        body: .TableDumpV2(.RibAfi(RibAfiEntries {
+            subtype: .RibIpv6Unicast,
+            sequence_number: 11u32,
+            prefix: p6,
+            entries: [
+                RibEntry {
+                    peer_index: 3u16,
+                    originated_time: 1699999100u32,
+                    path_id: .None,
+                    attributes: [
+                        PathAttribute.from_value(.Origin(.Igp)),
+                        PathAttribute.from_value(.AsPath(AsPath.from_sequence([174u32, 13335u32]))),
+                        PathAttribute.from_value(.MpReachNlri(MpReachNlri {
+                            afi: .Ipv6,
+                            safi: .Unicast,
+                            next_hop: .Ipv6LinkLocal {
+                                global: Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16),
+                                link_local: Ipv6Addr.from_segments(0xFE80u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16),
+                            },
+                            nlri: [NlriPrefix.plain(p6)],
+                        })),
+                        PathAttribute.from_value(.LargeCommunities([
+                            LargeCommunity { global_admin: 13335u32, local_data_1: 1u32, local_data_2: 2u32 },
+                        ])),
+                    ],
+                },
+            ],
+        })),
+    }
+
+    let w4: Vec<u8> = encode_mrt_record_to_vec(rib4)?
+    let w6: Vec<u8> = encode_mrt_record_to_vec(rib6)?
+    let r4: Reader = Reader.new(w4.view_of())
+    let d4: MrtRecord = decode_mrt_record(mut r4)?
+    let r6: Reader = Reader.new(w6.view_of())
+    let d6: MrtRecord = decode_mrt_record(mut r6)?
+    assert d4.body == rib4.body
+    assert d6.body == rib6.body
+
+    // Verify re-encoding is byte-for-byte deterministic
+    assert mrt_bytes_eq(w6.view_of(), encode_mrt_record_to_vec(d6)?.view_of())
+}
+
+test "mrt_table_dump_v2_addpath_and_rib_generic" {
+    let p4: Prefix = .V4(Ipv4Prefix.new(Ipv4Addr.new(192u8, 0u8, 2u8, 0u8), 24u8)?)
+    let rib4_ap: MrtRecord = MrtRecord {
+        header: MrtHeader {
+            timestamp: 1700000010u32,
+            microseconds: .None,
+            mrt_type: .TableDumpV2,
+            subtype: 8u16,
+            body_length: 0u32,
+        },
+        body: .TableDumpV2(.RibAfi(RibAfiEntries {
+            subtype: .RibIpv4UnicastAddPath,
+            sequence_number: 1u32,
+            prefix: p4,
+            entries: [
+                RibEntry {
+                    peer_index: 0u16,
+                    originated_time: 1700000005u32,
+                    path_id: .Some(101u32),
+                    attributes: [
+                        PathAttribute.from_value(.Origin(.Igp)),
+                        PathAttribute.from_value(.AsPath(AsPath.from_sequence([64512u32]))),
+                        PathAttribute.from_value(.NextHop(Ipv4Addr.new(192u8, 0u8, 2u8, 1u8))),
+                    ],
+                },
+                RibEntry {
+                    peer_index: 0u16,
+                    originated_time: 1700000006u32,
+                    path_id: .Some(102u32),
+                    attributes: [
+                        PathAttribute.from_value(.Origin(.Igp)),
+                        PathAttribute.from_value(.AsPath(AsPath.from_sequence([64512u32, 64513u32]))),
+                        PathAttribute.from_value(.NextHop(Ipv4Addr.new(192u8, 0u8, 2u8, 2u8))),
+                    ],
+                },
+            ],
+        })),
+    }
+
+    let p6: Prefix = .V6(Ipv6Prefix.new(Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 0x99u16, 0u16, 0u16, 0u16, 0u16, 0u16), 48u8)?)
+    let rib6_ap: MrtRecord = MrtRecord {
+        header: MrtHeader {
+            timestamp: 1700000011u32,
+            microseconds: .None,
+            mrt_type: .TableDumpV2,
+            subtype: 10u16,
+            body_length: 0u32,
+        },
+        body: .TableDumpV2(.RibAfi(RibAfiEntries {
+            subtype: .RibIpv6UnicastAddPath,
+            sequence_number: 2u32,
+            prefix: p6,
+            entries: [
+                RibEntry {
+                    peer_index: 1u16,
+                    originated_time: 1700000008u32,
+                    path_id: .Some(202u32),
+                    attributes: [
+                        PathAttribute.from_value(.Origin(.Igp)),
+                        PathAttribute.from_value(.AsPath(AsPath.from_sequence([396982u32]))),
+                        PathAttribute.from_value(.MpReachNlri(MpReachNlri {
+                            afi: .Ipv6,
+                            safi: .Unicast,
+                            next_hop: .Ipv6(Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 9u16)),
+                            nlri: [NlriPrefix.plain(p6)],
+                        })),
+                    ],
+                },
+            ],
+        })),
+    }
+
+    let rib_gen: MrtRecord = MrtRecord {
+        header: MrtHeader {
+            timestamp: 1700000012u32,
+            microseconds: .None,
+            mrt_type: .TableDumpV2,
+            subtype: 6u16,
+            body_length: 0u32,
+        },
+        body: .TableDumpV2(.RibGeneric(RibGenericEntries {
+            add_path: false,
+            sequence_number: 3u32,
+            afi: .Ipv4,
+            safi: .Multicast,
+            nlri: NlriPrefix.plain(p4),
+            entries: [
+                RibEntry {
+                    peer_index: 2u16,
+                    originated_time: 1700000009u32,
+                    path_id: .None,
+                    attributes: [
+                        PathAttribute.from_value(.Origin(.Incomplete)),
+                        PathAttribute.from_value(.AsPath(AsPath.from_sequence([65001u32]))),
+                    ],
+                },
+            ],
+        })),
+    }
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_mrt_record(rib4_ap, mut stream)?
+    encode_mrt_record(rib6_ap, mut stream)?
+    encode_mrt_record(rib_gen, mut stream)?
+
+    let recs: Vec<MrtRecord> = decode_mrt_stream(stream.view_of())?
+    assert recs.len() == 3u64
+    assert recs[0u64].body == rib4_ap.body
+    assert recs[1u64].body == rib6_ap.body
+    assert recs[2u64].body == rib_gen.body
+}
+
+test "mrt_bgp4mp_and_bgp4mp_et_all_subtypes" {
+    let sc2: MrtRecord = MrtRecord {
+        header: MrtHeader {
+            timestamp: 1700001000u32,
+            microseconds: .None,
+            mrt_type: .Bgp4Mp,
+            subtype: 0u16,
+            body_length: 0u32,
+        },
+        body: .Bgp4Mp(.StateChange(Bgp4MpStateChange {
+            subtype: .StateChange,
+            peer_as: 64512u32,
+            local_as: 64513u32,
+            interface_index: 2u16,
+            peer_ip: .V4(Ipv4Addr.new(192u8, 0u8, 2u8, 1u8)),
+            local_ip: .V4(Ipv4Addr.new(192u8, 0u8, 2u8, 2u8)),
+            old_state: .OpenConfirm,
+            new_state: .Established,
+        })),
+    }
+
+    let sc4_et: MrtRecord = MrtRecord {
+        header: MrtHeader {
+            timestamp: 1700001001u32,
+            microseconds: .Some(987654u32),
+            mrt_type: .Bgp4MpEt,
+            subtype: 5u16,
+            body_length: 0u32,
+        },
+        body: .Bgp4Mp(.StateChange(Bgp4MpStateChange {
+            subtype: .StateChangeAs4,
+            peer_as: 396982u32,
+            local_as: 13335u32,
+            interface_index: 0u16,
+            peer_ip: .V6(Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16)),
+            local_ip: .V6(Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 2u16)),
+            old_state: .Idle,
+            new_state: .Connect,
+        })),
+    }
+
+    let msg_as4_local: MrtRecord = MrtRecord {
+        header: MrtHeader {
+            timestamp: 1700001002u32,
+            microseconds: .Some(123456u32),
+            mrt_type: .Bgp4MpEt,
+            subtype: 7u16,
+            body_length: 0u32,
+        },
+        body: .Bgp4Mp(.Message(Bgp4MpMessage {
+            subtype: .MessageAs4Local,
+            peer_as: 4200000001u32,
+            local_as: 65000u32,
+            interface_index: 1u16,
+            peer_ip: .V4(Ipv4Addr.new(10u8, 0u8, 0u8, 1u8)),
+            local_ip: .V4(Ipv4Addr.new(10u8, 0u8, 0u8, 2u8)),
+            message: .KeepAlive,
+        })),
+    }
+
+    let msg_ap: MrtRecord = MrtRecord {
+        header: MrtHeader {
+            timestamp: 1700001003u32,
+            microseconds: .None,
+            mrt_type: .Bgp4Mp,
+            subtype: 9u16,
+            body_length: 0u32,
+        },
+        body: .Bgp4Mp(.Message(Bgp4MpMessage {
+            subtype: .MessageAs4AddPath,
+            peer_as: 396982u32,
+            local_as: 13335u32,
+            interface_index: 3u16,
+            peer_ip: .V4(Ipv4Addr.new(198u8, 51u8, 100u8, 1u8)),
+            local_ip: .V4(Ipv4Addr.new(198u8, 51u8, 100u8, 2u8)),
+            message: .Update(UpdateMessage {
+                withdrawn_routes: [],
+                attributes: [
+                    PathAttribute.from_value(.Origin(.Igp)),
+                    PathAttribute.from_value(.AsPath(AsPath.from_sequence([396982u32]))),
+                    PathAttribute.from_value(.NextHop(Ipv4Addr.new(198u8, 51u8, 100u8, 1u8))),
+                ],
+                nlri: [
+                    NlriPrefix.with_path_id(.V4(Ipv4Prefix.new(Ipv4Addr.new(203u8, 0u8, 113u8, 0u8), 24u8)?), 555u32),
+                ],
+            }),
+        })),
+    }
+
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_mrt_record(sc2, mut stream)?
+    encode_mrt_record(sc4_et, mut stream)?
+    encode_mrt_record(msg_as4_local, mut stream)?
+    encode_mrt_record(msg_ap, mut stream)?
+
+    let recs: Vec<MrtRecord> = decode_mrt_stream(stream.view_of())?
+    assert recs.len() == 4u64
+    assert recs[0u64].body == sc2.body
+    assert recs[1u64].header.microseconds == .Some(987654u32)
+    assert recs[1u64].body == sc4_et.body
+    assert recs[2u64].header.microseconds == .Some(123456u32)
+    assert recs[2u64].body == msg_as4_local.body
+    assert recs[3u64].body == msg_ap.body
+}
+
+test "mrt_encoder_safety_checks" {
+    // Mixed IPv4/IPv6 in BGP4MP must fail
+    let bad_ip: MrtRecord = MrtRecord {
+        header: MrtHeader {
+            timestamp: 1u32,
+            microseconds: .None,
+            mrt_type: .Bgp4Mp,
+            subtype: 4u16,
+            body_length: 0u32,
+        },
+        body: .Bgp4Mp(.Message(Bgp4MpMessage {
+            subtype: .MessageAs4,
+            peer_as: 64512u32,
+            local_as: 64513u32,
+            interface_index: 0u16,
+            peer_ip: .V4(Ipv4Addr.new(10u8, 0u8, 0u8, 1u8)),
+            local_ip: .V6(Ipv6Addr.unspecified()),
+            message: .KeepAlive,
+        })),
+    }
+    let r1: Result<Vec<u8>, WireError> = try encode_mrt_record_to_vec(bad_ip)
+    assert r1 == .Err(.InconsistentEncoding)
+
+    // Non-ADD-PATH BGP4MP subtype carrying ADD-PATH path_id must fail
+    let bad_ap: MrtRecord = MrtRecord {
+        header: MrtHeader {
+            timestamp: 1u32,
+            microseconds: .None,
+            mrt_type: .Bgp4Mp,
+            subtype: 4u16,
+            body_length: 0u32,
+        },
+        body: .Bgp4Mp(.Message(Bgp4MpMessage {
+            subtype: .MessageAs4,
+            peer_as: 64512u32,
+            local_as: 64513u32,
+            interface_index: 0u16,
+            peer_ip: .V4(Ipv4Addr.new(10u8, 0u8, 0u8, 1u8)),
+            local_ip: .V4(Ipv4Addr.new(10u8, 0u8, 0u8, 2u8)),
+            message: .Update(UpdateMessage {
+                withdrawn_routes: [],
+                attributes: [],
+                nlri: [
+                    NlriPrefix.with_path_id(.V4(Ipv4Prefix.new(Ipv4Addr.new(10u8, 0u8, 0u8, 0u8), 8u8)?), 1u32),
+                ],
+            }),
+        })),
+    }
+    let r2: Result<Vec<u8>, WireError> = try encode_mrt_record_to_vec(bad_ap)
+    assert r2 == .Err(.InconsistentEncoding)
+
+    // 4-byte ASN in 2-byte BGP4MP subtype must fail with ValueTooLarge
+    let bad_asn: MrtRecord = MrtRecord {
+        header: MrtHeader {
+            timestamp: 1u32,
+            microseconds: .None,
+            mrt_type: .Bgp4Mp,
+            subtype: 1u16,
+            body_length: 0u32,
+        },
+        body: .Bgp4Mp(.Message(Bgp4MpMessage {
+            subtype: .Message,
+            peer_as: 70000u32,
+            local_as: 64512u32,
+            interface_index: 0u16,
+            peer_ip: .V4(Ipv4Addr.new(10u8, 0u8, 0u8, 1u8)),
+            local_ip: .V4(Ipv4Addr.new(10u8, 0u8, 0u8, 2u8)),
+            message: .KeepAlive,
+        })),
+    }
+    let r3: Result<Vec<u8>, WireError> = try encode_mrt_record_to_vec(bad_asn)
+    assert r3 == .Err(.ValueTooLarge { value: 70000u64, max: 65535u64 })
+}
+
+test "mrt_table_dump_v2_full_rfc4760_mp_reach_interop" {
+    // Some encoders emit full RFC 4760 MP_REACH_NLRI (starting with AFI 0x0002) inside RIB_IPV6_UNICAST;
+    // verify our decoder handles BOTH abbreviated RFC 6396 §4.3.4 and full RFC 4760 forms identically.
+    let p6: Prefix = .V6(Ipv6Prefix.new(Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16), 32u8)?)
+    let nh: Ipv6Addr = Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16)
+    let mp: MpReachNlri = MpReachNlri {
+        afi: .Ipv6,
+        safi: .Unicast,
+        next_hop: .Ipv6(nh),
+        nlri: [NlriPrefix.plain(p6)],
+    }
+
+    let attr_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_path_attribute(PathAttribute.from_value(.Origin(.Igp)), .Bits32, false, mut attr_buf)?
+    encode_path_attribute(PathAttribute.from_value(.AsPath(AsPath.from_sequence([64512u32]))), .Bits32, false, mut attr_buf)?
+    // Non-abbreviated full RFC 4760 MP_REACH_NLRI inside RIB entry!
+    encode_path_attribute(PathAttribute.from_value(.MpReachNlri(mp.clone())), .Bits32, false, mut attr_buf)?
+
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    body.push_u32_be(42u32) // sequence_number
+    encode_prefix(p6, mut body)?
+    body.push_u16_be(1u16) // entry_count
+    body.push_u16_be(0u16) // peer_index
+    body.push_u32_be(1700000000u32) // originated_time
+    body.push_u16_be(attr_buf.len().to_u16())
+    body.push_bytes(attr_buf.view_of())
+
+    let rec_wire: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_mrt_header(MrtHeader {
+        timestamp: 1700000000u32,
+        microseconds: .None,
+        mrt_type: .TableDumpV2,
+        subtype: 4u16,
+        body_length: body.len().to_u32(),
+    }, mut rec_wire)?
+    rec_wire.push_bytes(body.view_of())
+
+    let r: Reader = Reader.new(rec_wire.view_of())
+    let dec: MrtRecord = decode_mrt_record(mut r)?
+    assert r.is_empty()
+    assert dec.body is .TableDumpV2(.RibAfi(_))
+    if dec.body is .TableDumpV2(.RibAfi(rib)) {
+        assert rib.sequence_number == 42u32
+        assert rib.prefix == p6
+        assert rib.entries.len() == 1u64
+        assert rib.entries[0u64].attributes.len() == 3u64
+        assert rib.entries[0u64].attributes[2u64].value == .MpReachNlri(mp)
+    }
+}
+
+test "mrt_bgp4mp_2byte_local_and_addpath_subtypes" {
+    let subs: [Bgp4MpSubtype; 5] = [
+        .Message,
+        .MessageLocal,
+        .MessageAddPath,
+        .MessageLocalAddPath,
+        .MessageAs4LocalAddPath,
+    ]
+    let i: u64 = 0u64
+    while i < 5u64 {
+        let st: Bgp4MpSubtype = subs[i]
+        let pid: Option<u32> = if st.is_add_path() { .Some(77u32) } else { .None }
+        let rec: MrtRecord = MrtRecord {
+            header: MrtHeader {
+                timestamp: 1700002000u32 + i.to_u32(),
+                microseconds: .None,
+                mrt_type: .Bgp4Mp,
+                subtype: st.to_u16(),
+                body_length: 0u32,
+            },
+            body: .Bgp4Mp(.Message(Bgp4MpMessage {
+                subtype: st,
+                peer_as: 64512u32,
+                local_as: 64513u32,
+                interface_index: 0u16,
+                peer_ip: .V4(Ipv4Addr.new(192u8, 0u8, 2u8, 10u8)),
+                local_ip: .V4(Ipv4Addr.new(192u8, 0u8, 2u8, 11u8)),
+                message: .Update(UpdateMessage {
+                    withdrawn_routes: [],
+                    attributes: [
+                        PathAttribute.from_value(.Origin(.Igp)),
+                        PathAttribute.from_value(.AsPath(AsPath.from_sequence([64512u32]))),
+                        PathAttribute.from_value(.NextHop(Ipv4Addr.new(192u8, 0u8, 2u8, 10u8))),
+                    ],
+                    nlri: [NlriPrefix { prefix: .V4(Ipv4Prefix.new(Ipv4Addr.new(10u8, 1u8, 0u8, 0u8), 16u8)?), path_id: pid }],
+                }),
+            })),
+        }
+        let wire: Vec<u8> = encode_mrt_record_to_vec(rec)?
+        let r: Reader = Reader.new(wire.view_of())
+        let dec: MrtRecord = decode_mrt_record(mut r)?
+        assert r.is_empty()
+        assert dec.body == rec.body
+        i += 1u64
+    }
+}
+
+test "mrt_raw_other_types_and_invalid_type_or_subtype" {
+    // ISIS_ET (33) preserves payload as Raw with microseconds
+    let isis_et: MrtRecord = MrtRecord {
+        header: MrtHeader {
+            timestamp: 1700003000u32,
+            microseconds: .Some(444444u32),
+            mrt_type: .IsisEt,
+            subtype: 0u16,
+            body_length: 0u32,
+        },
+        body: .Raw { data: [0x83u8, 0x1Bu8, 0x01u8, 0x00u8] },
+    }
+    let w: Vec<u8> = encode_mrt_record_to_vec(isis_et)?
+    assert w.len() == 20u64
+    let r1: Reader = Reader.new(w.view_of())
+    let dec: MrtRecord = decode_mrt_record(mut r1)?
+    assert dec.header.microseconds == .Some(444444u32)
+    assert dec.body == isis_et.body
+
+    // Unknown MRT type 999 -> InvalidMrtType
+    let bad_type: [u8; 12] = [0u8, 0u8, 0u8, 1u8, 0x03u8, 0xE7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let r2: Reader = Reader.new(bad_type)
+    assert (try decode_mrt_record(mut r2)) == .Err(.InvalidMrtType { raw: 999u16 })
+
+    // Invalid BGP4MP subtype 99 -> InvalidMrtSubtype
+    let bad_sub: [u8; 12] = [0u8, 0u8, 0u8, 1u8, 0u8, 16u8, 0u8, 99u8, 0u8, 0u8, 0u8, 0u8]
+    let r3: Reader = Reader.new(bad_sub)
+    assert (try decode_mrt_record(mut r3)) == .Err(.InvalidMrtSubtype { mrt_type: 16u16, subtype: 99u16 })
+}

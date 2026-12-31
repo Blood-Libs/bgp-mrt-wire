@@ -1,0 +1,627 @@
+/// Unit tests for network primitives, CIDR formatting, NLRI prefixes, BGP-4 message framing,
+/// OPEN capabilities (RFC 5492 / 9072), all BGP path attributes (RFC 4271 / 4760 / 1997 /
+/// 4360 / 5668 / 6793 / 7911 / 8092), NOTIFICATION, KEEPALIVE, and ROUTE_REFRESH.
+namespace bgp_mrt_wire
+
+priv fn bgp_bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0u64
+    while i < a.len() {
+        if a[i] != b[i] { return false }
+        i += 1u64
+    }
+    true
+}
+
+test "ipv4_and_ipv6_canonical_formatting" {
+    let v4: Ipv4Addr = Ipv4Addr.new(192u8, 0u8, 2u8, 1u8)
+    assert v4.format() == "192.0.2.1"
+    assert Ipv4Addr.unspecified().format() == "0.0.0.0"
+
+    let p4: Ipv4Prefix = Ipv4Prefix.new(Ipv4Addr.new(192u8, 0u8, 2u8, 0u8), 24u8)?
+    assert p4.format_cidr() == "192.0.2.0/24"
+    assert p4.has_clean_host_bits()
+    let dirty_p4: Ipv4Prefix = Ipv4Prefix.new(Ipv4Addr.new(192u8, 0u8, 2u8, 255u8), 24u8)?
+    assert !dirty_p4.has_clean_host_bits()
+    assert dirty_p4.format_cidr() == "192.0.2.0/24"
+
+    let doc6: Ipv6Addr = Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16)
+    let p6: Ipv6Prefix = Ipv6Prefix.new(doc6, 32u8)?
+    assert p6.format_cidr() == "2001:db8::/32"
+
+    // RFC 5952 compression edge cases: ::, ::1, single-zero not compressed, leftmost tie-break
+    assert Ipv6Addr.unspecified().format() == "::"
+    let loopback: Ipv6Addr = Ipv6Addr.from_segments(0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16)
+    assert loopback.format() == "::1"
+    let single_zero: Ipv6Addr = Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 0u16, 1u16, 1u16, 1u16, 1u16, 1u16)
+    assert single_zero.format() == "2001:db8:0:1:1:1:1:1"
+    let tie: Ipv6Addr = Ipv6Addr.from_segments(0x2001u16, 0u16, 0u16, 1u16, 0u16, 0u16, 0u16, 1u16)
+    assert tie.format() == "2001:0:0:1::1"
+    let tie_eq: Ipv6Addr = Ipv6Addr.from_segments(0x2001u16, 0u16, 0u16, 1u16, 0u16, 0u16, 1u16, 1u16)
+    assert tie_eq.format() == "2001::1:0:0:1:1"
+    let ll: Ipv6Addr = Ipv6Addr.from_segments(0xFE80u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16)
+    assert ll.is_link_local()
+    assert ll.format() == "fe80::1"
+}
+
+test "nlri_prefix_codec_and_strict_bitmask" {
+    // 192.0.2.0/24 -> [24, 192, 0, 2]; 0.0.0.0/0 -> [0]; 10.1.2.3/32 -> [32, 10, 1, 2, 3]
+    let wire4: [u8; 10] = [24u8, 192u8, 0u8, 2u8, 0u8, 32u8, 10u8, 1u8, 2u8, 3u8]
+    let r4: Reader = Reader.new(wire4)
+    let a: Ipv4Prefix = r4.read_ipv4_prefix(true)?
+    let b: Ipv4Prefix = r4.read_ipv4_prefix(true)?
+    let c: Ipv4Prefix = r4.read_ipv4_prefix(true)?
+    assert r4.is_empty()
+    assert a.format_cidr() == "192.0.2.0/24"
+    assert b.format_cidr() == "0.0.0.0/0"
+    assert c.format_cidr() == "10.1.2.3/32"
+
+    // Non-zero host bits in /20 (10.0.15.0/20 has 0x0F in low nibble of byte 2)
+    let dirty_wire: [u8; 4] = [20u8, 10u8, 0u8, 0x0Fu8]
+    let r_perm: Reader = Reader.new(dirty_wire)
+    let p_perm: Ipv4Prefix = r_perm.read_ipv4_prefix(false)?
+    assert !p_perm.has_clean_host_bits()
+    assert p_perm.format_cidr() == "10.0.0.0/20"
+
+    let r_strict: Reader = Reader.new(dirty_wire)
+    let strict_rejected: bool = try {
+        let _ = r_strict.read_ipv4_prefix(true)?
+        false
+    } catch {
+        WireError.NonZeroPrefixHostBits { bit_len: 20u8, .. } => true,
+        _ => ?,
+    }
+    assert strict_rejected
+
+    // IPv6 /48 + /128 + ADD-PATH round-trip
+    let p6_48: NlriPrefix = NlriPrefix.with_path_id(
+        .V6(Ipv6Prefix.new(Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 0xCAFEu16, 0u16, 0u16, 0u16, 0u16, 0u16), 48u8)?),
+        42u32,
+    )
+    let p6_128: NlriPrefix = NlriPrefix.with_path_id(
+        .V6(Ipv6Prefix.new(Ipv6Addr.from_segments(0x2606u16, 0x4700u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0x1111u16), 128u8)?),
+        99u32,
+    )
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_nlri_prefix(p6_48, mut buf)?
+    encode_nlri_prefix(p6_128, mut buf)?
+    // 4 (path_id) + 1 (len) + 6 (48 bits) = 11 bytes; 4 + 1 + 16 = 21 bytes; total = 32 bytes
+    assert buf.len() == 32u64
+    let r6: Reader = Reader.new(buf.view_of())
+    let opts: NlriDecodeOptions = NlriDecodeOptions { add_path: true, strict_bits: true }
+    let list: Vec<NlriPrefix> = read_nlri_list(mut r6, .Ipv6, opts)?
+    assert list.len() == 2u64
+    assert list[0u64] == p6_48
+    assert list[1u64] == p6_128
+}
+
+test "bgp_header_validation_and_keepalive" {
+    let ka: Vec<u8> = encode_bgp_message_to_vec(.KeepAlive, .Bits32)?
+    assert ka.len() == 19u64
+    assert ka[16u64] == 0u8
+    assert ka[17u64] == 19u8
+    assert ka[18u64] == 4u8
+    assert decode_bgp_message_exact(ka.view_of(), .Bits32, false)? == .KeepAlive
+
+    // Corrupt marker byte
+    let bad_marker: Vec<u8> = ka.clone()
+    std.bytes.set_byte(mut bad_marker, 5u64, 0xFEu8)
+    let got_bad_marker: bool = try {
+        let _ = decode_bgp_message_exact(bad_marker.view_of(), .Bits32, false)?
+        false
+    } catch {
+        WireError.InvalidMarker { offset: 0u64 } => true,
+        _ => ?,
+    }
+    assert got_bad_marker
+
+    // KEEPALIVE with length 20 must fail (RFC 4271 §4.4)
+    let bad_ka: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bgp_header(BgpHeader { length: 20u16, msg_type: .KeepAlive }, mut bad_ka)
+    bad_ka.push_byte(0u8)
+    let got_bad_len: bool = try {
+        let _ = decode_bgp_message_exact(bad_ka.view_of(), .Bits32, false)?
+        false
+    } catch {
+        WireError.InvalidBgpLength { length: 20u16 } => true,
+        _ => ?,
+    }
+    assert got_bad_len
+
+    // OPEN length > 4096 must fail (RFC 8654)
+    let bad_open: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bgp_header(BgpHeader { length: 4097u16, msg_type: .Open }, mut bad_open)
+    let r_open: Reader = Reader.new(bad_open.view_of())
+    let got_open_len: bool = try {
+        let _ = decode_bgp_header(mut r_open)?
+        false
+    } catch {
+        WireError.InvalidBgpLength { length: 4097u16 } => true,
+        _ => ?,
+    }
+    assert got_open_len
+}
+
+test "bgp_open_all_capabilities_and_rfc9072" {
+    let caps: Vec<Capability> = [
+        .Multiprotocol { afi: .Ipv4, safi: .Unicast },
+        .Multiprotocol { afi: .Ipv6, safi: .Unicast },
+        .RouteRefresh,
+        .ExtendedNextHop {
+            entries: [
+                ExtendedNextHopEntry { nlri_afi: .Ipv4, nlri_safi: .Unicast, nexthop_afi: .Ipv6 },
+            ],
+        },
+        .BgpExtendedMessage,
+        .GracefulRestart {
+            restart_state: true,
+            restart_time: 120u16,
+            address_families: [
+                GracefulRestartAf { afi: .Ipv4, safi: .Unicast, forwarding_state: true },
+                GracefulRestartAf { afi: .Ipv6, safi: .Unicast, forwarding_state: false },
+            ],
+        },
+        .FourOctetAs { asn: 133350u32 },
+        .AddPath {
+            entries: [
+                AddPathEntry { afi: .Ipv4, safi: .Unicast, mode: .SendReceive },
+                AddPathEntry { afi: .Ipv6, safi: .Unicast, mode: .Receive },
+            ],
+        },
+        .EnhancedRouteRefresh,
+        .Unknown { code: 199u8, data: [0xDEu8, 0xADu8, 0xBEu8, 0xEFu8] },
+    ]
+    let open: OpenMessage = OpenMessage.new(
+        23456u16,
+        90u16,
+        Ipv4Addr.new(198u8, 51u8, 100u8, 1u8),
+        [
+            .Capabilities { caps: move caps },
+            .Raw { param_type: 99u8, data: [1u8, 2u8, 3u8] },
+        ],
+    )
+    assert open.effective_asn() == 133350u32
+    let msg: BgpMessage = .Open(open.clone())
+    let wire: Vec<u8> = encode_bgp_message_to_vec(msg, .Bits32)?
+    let decoded: BgpMessage = decode_bgp_message_exact(wire.view_of(), .Bits32, false)?
+    assert decoded == .Open(open)
+
+    // RFC 9072 extended optional parameters (> 255 bytes)
+    let big_raw: Vec<u8> = Vec.filled<u8>(260u64, 0xABu8)
+    let ext_open: OpenMessage = OpenMessage {
+        version: 4u8,
+        my_as: 65001u16,
+        hold_time: 180u16,
+        bgp_identifier: Ipv4Addr.new(10u8, 0u8, 0u8, 1u8),
+        extended_opt_params: true,
+        opt_params: [
+            .Capabilities { caps: [.FourOctetAs { asn: 4200000001u32 }] },
+            .Raw { param_type: 120u8, data: move big_raw },
+        ],
+    }
+    let ext_wire: Vec<u8> = encode_bgp_message_to_vec(.Open(ext_open.clone()), .Bits32)?
+    // Byte 28 (19 header + 9 open header) is Non-Ext OP Len = 255, byte 29 is 255
+    assert ext_wire[28u64] == 255u8
+    assert ext_wire[29u64] == 255u8
+    let ext_dec: BgpMessage = decode_bgp_message_exact(ext_wire.view_of(), .Bits32, false)?
+    assert ext_dec == .Open(ext_open)
+}
+
+test "bgp_update_all_path_attributes_and_roundtrip" {
+    let as_path: AsPath = AsPath {
+        segments: [
+            AsPathSegment { seg_type: .AsConfedSequence, asns: [65501u32, 65502u32] },
+            AsPathSegment { seg_type: .AsSequence, asns: [174u32, 13335u32, 396982u32] },
+            AsPathSegment { seg_type: .AsSet, asns: [64512u32, 64513u32] },
+        ],
+    }
+    assert as_path.route_len() == 4u64
+    let as4_path: AsPath = AsPath.from_sequence([396982u32, 4200000099u32])
+
+    let communities: Vec<Community> = [
+        .NoExport,
+        .NoAdvertise,
+        .NoExportSubConfed,
+        .Custom { asn: 13335u16, value: 100u16 },
+    ]
+    assert communities[0u64].format() == "no-export"
+    assert communities[3u64].format() == "13335:100"
+
+    let ext_comms: Vec<ExtendedCommunity> = [
+        .TwoOctetAs { transitive: true, subtype: 0x02u8, global_admin: 65000u16, local_admin: 1000u32 },
+        .Ipv4Addr { transitive: true, subtype: 0x03u8, global_admin: Ipv4Addr.new(10u8, 1u8, 2u8, 3u8), local_admin: 55u16 },
+        .FourOctetAs { transitive: true, subtype: 0x02u8, global_admin: 396982u32, local_admin: 77u16 },
+        .Opaque { transitive: false, subtype: 0x0Bu8, value: 0x010203040506u64 },
+        .Raw { raw: 0x8006_0000_47C3_5000u64 },
+    ]
+    assert ext_comms[0u64].is_route_target()
+    assert ext_comms[1u64].is_route_origin()
+    assert ext_comms[2u64].is_route_target()
+    assert !ext_comms[3u64].is_route_target()
+
+    let large_comms: Vec<LargeCommunity> = [
+        LargeCommunity { global_admin: 13335u32, local_data_1: 100u32, local_data_2: 200u32 },
+        LargeCommunity { global_admin: 4200000001u32, local_data_1: 0u32, local_data_2: 999999u32 },
+    ]
+    assert large_comms[0u64].format() == "13335:100:200"
+
+    let mp_reach: MpReachNlri = MpReachNlri {
+        afi: .Ipv6,
+        safi: .Unicast,
+        next_hop: .Ipv6LinkLocal {
+            global: Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16),
+            link_local: Ipv6Addr.from_segments(0xFE80u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16),
+        },
+        nlri: [
+            NlriPrefix.plain(.V6(Ipv6Prefix.new(Ipv6Addr.from_segments(0x2606u16, 0x4700u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16), 32u8)?)),
+            NlriPrefix.plain(.V6(Ipv6Prefix.new(Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 0xABCDu16, 0u16, 0u16, 0u16, 0u16, 0u16), 48u8)?)),
+        ],
+    }
+
+    let mp_unreach: MpUnreachNlri = MpUnreachNlri {
+        afi: .Ipv6,
+        safi: .Multicast,
+        withdrawn: [
+            NlriPrefix.plain(.V6(Ipv6Prefix.new(Ipv6Addr.from_segments(0xFF0Eu16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16), 16u8)?)),
+        ],
+    }
+
+    // Also exercise extended attribute length (> 255 bytes) with an Unknown attribute
+    let big_unknown: Vec<u8> = Vec.filled<u8>(300u64, 0x5Au8)
+    let attrs: Vec<PathAttribute> = [
+        PathAttribute.from_value(.Origin(.Igp)),
+        PathAttribute.from_value(.AsPath(move as_path)),
+        PathAttribute.from_value(.NextHop(Ipv4Addr.new(192u8, 0u8, 2u8, 254u8))),
+        PathAttribute.from_value(.MultiExitDisc(50u32)),
+        PathAttribute.from_value(.LocalPref(200u32)),
+        PathAttribute.from_value(.AtomicAggregate),
+        PathAttribute.from_value(.Aggregator { asn: 133350u32, asn_len: .Bits32, ip: Ipv4Addr.new(198u8, 51u8, 100u8, 5u8) }),
+        PathAttribute.from_value(.Communities(move communities)),
+        PathAttribute.from_value(.OriginatorId(Ipv4Addr.new(10u8, 255u8, 0u8, 1u8))),
+        PathAttribute.from_value(.ClusterList([Ipv4Addr.new(10u8, 0u8, 0u8, 1u8), Ipv4Addr.new(10u8, 0u8, 0u8, 2u8)])),
+        PathAttribute.from_value(.MpReachNlri(move mp_reach)),
+        PathAttribute.from_value(.MpUnreachNlri(move mp_unreach)),
+        PathAttribute.from_value(.ExtendedCommunities(move ext_comms)),
+        PathAttribute.from_value(.As4Path(move as4_path)),
+        PathAttribute.from_value(.As4Aggregator { asn: 4200000002u32, ip: Ipv4Addr.new(203u8, 0u8, 113u8, 7u8) }),
+        PathAttribute.from_value(.LargeCommunities(move large_comms)),
+        PathAttribute {
+            flags: AttrFlags.optional_transitive().with_extended(true),
+            value: .Unknown { type_code: 250u8, data: move big_unknown },
+        },
+    ]
+
+    let upd: UpdateMessage = UpdateMessage {
+        withdrawn_routes: [
+            NlriPrefix.plain(.V4(Ipv4Prefix.new(Ipv4Addr.new(198u8, 51u8, 100u8, 0u8), 24u8)?)),
+        ],
+        attributes: move attrs,
+        nlri: [
+            NlriPrefix.plain(.V4(Ipv4Prefix.new(Ipv4Addr.new(203u8, 0u8, 113u8, 0u8), 24u8)?)),
+            NlriPrefix.plain(.V4(Ipv4Prefix.new(Ipv4Addr.new(192u8, 0u8, 2u8, 0u8), 25u8)?)),
+        ],
+    }
+
+    let wire: Vec<u8> = encode_bgp_message_to_vec(.Update(upd.clone()), .Bits32)?
+    let decoded: BgpMessage = decode_bgp_message_exact(wire.view_of(), .Bits32, false)?
+    assert decoded == .Update(upd)
+}
+
+test "bgp_update_2byte_asn_and_as4_path_merge" {
+    let as2: AsPath = AsPath.from_sequence([64512u32, 64513u32, AS_TRANS, AS_TRANS])
+    let as4: AsPath = AsPath.from_sequence([396982u32, 4200000010u32])
+    let merged: AsPath = AsPath.merge_as4_path(as2, as4)
+    assert merged == AsPath.from_sequence([64512u32, 64513u32, 396982u32, 4200000010u32])
+    assert merged.origin_asn() == .Some(4200000010u32)
+
+    // RFC 6793 §4.2.3: if AS_PATH shorter than AS4_PATH, ignore AS4_PATH
+    let short2: AsPath = AsPath.from_sequence([64512u32])
+    assert AsPath.merge_as4_path(short2, as4) == short2
+
+    // Encode/decode 2-byte AS_PATH + 2-byte AGGREGATOR + 4-byte AS4_PATH
+    let upd: UpdateMessage = UpdateMessage {
+        withdrawn_routes: [],
+        attributes: [
+            PathAttribute.from_value(.Origin(.Egp)),
+            PathAttribute.from_value(.AsPath(move as2)),
+            PathAttribute.from_value(.NextHop(Ipv4Addr.new(10u8, 0u8, 0u8, 1u8))),
+            PathAttribute.from_value(.Aggregator { asn: 23456u32, asn_len: .Bits16, ip: Ipv4Addr.new(10u8, 0u8, 0u8, 2u8) }),
+            PathAttribute.from_value(.As4Path(move as4)),
+        ],
+        nlri: [NlriPrefix.plain(.V4(Ipv4Prefix.new(Ipv4Addr.new(10u8, 20u8, 0u8, 0u8), 16u8)?))],
+    }
+    let wire: Vec<u8> = encode_bgp_message_to_vec(.Update(upd.clone()), .Bits16)?
+    let dec: BgpMessage = decode_bgp_message_exact(wire.view_of(), .Bits16, false)?
+    assert dec == .Update(upd)
+}
+
+test "bgp_update_add_path_and_notification_and_route_refresh" {
+    let upd_ap: UpdateMessage = UpdateMessage {
+        withdrawn_routes: [
+            NlriPrefix.with_path_id(.V4(Ipv4Prefix.new(Ipv4Addr.new(192u8, 0u8, 2u8, 0u8), 24u8)?), 10u32),
+        ],
+        attributes: [
+            PathAttribute.from_value(.Origin(.Incomplete)),
+            PathAttribute.from_value(.AsPath(AsPath.from_sequence([64512u32]))),
+            PathAttribute.from_value(.NextHop(Ipv4Addr.new(192u8, 0u8, 2u8, 1u8))),
+            PathAttribute.from_value(.MpReachNlri(MpReachNlri {
+                afi: .Ipv6,
+                safi: .Unicast,
+                next_hop: .Ipv6(Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 2u16)),
+                nlri: [
+                    NlriPrefix.with_path_id(
+                        .V6(Ipv6Prefix.new(Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 1u16, 0u16, 0u16, 0u16, 0u16, 0u16), 48u8)?),
+                        777u32,
+                    ),
+                ],
+            })),
+        ],
+        nlri: [
+            NlriPrefix.with_path_id(.V4(Ipv4Prefix.new(Ipv4Addr.new(203u8, 0u8, 113u8, 0u8), 24u8)?), 11u32),
+            NlriPrefix.with_path_id(.V4(Ipv4Prefix.new(Ipv4Addr.new(203u8, 0u8, 113u8, 0u8), 24u8)?), 12u32),
+        ],
+    }
+    let wire_ap: Vec<u8> = encode_bgp_message_to_vec(.Update(upd_ap.clone()), .Bits32)?
+    let dec_ap: BgpMessage = decode_bgp_message_exact(wire_ap.view_of(), .Bits32, true)?
+    assert dec_ap == .Update(upd_ap)
+
+    // NOTIFICATION (Cease / Administrative Shutdown + RFC 8203 shutdown communication)
+    let notif: BgpMessage = .Notification(NotificationMessage {
+        error_code: 6u8,
+        error_subcode: 2u8,
+        data: [4u8, 0x74u8, 0x65u8, 0x73u8, 0x74u8],
+    })
+    let wire_n: Vec<u8> = encode_bgp_message_to_vec(notif, .Bits32)?
+    assert wire_n.len() == 26u64
+    assert decode_bgp_message_exact(wire_n.view_of(), .Bits32, false)? == notif
+
+    // ROUTE_REFRESH (RFC 2918 / RFC 7313 BoRR subtype = 1)
+    let rr: BgpMessage = .RouteRefresh(RouteRefreshMessage {
+        afi: .Ipv6,
+        subtype: 1u8,
+        safi: .Unicast,
+        data: [],
+    })
+    let wire_rr: Vec<u8> = encode_bgp_message_to_vec(rr, .Bits32)?
+    assert wire_rr.len() == 23u64
+    assert decode_bgp_message_exact(wire_rr.view_of(), .Bits32, false)? == rr
+}
+
+test "bgp_handcrafted_rfc4271_wire_vector" {
+    // Canonical BGP-4 UPDATE: withdrawn=0, ORIGIN=IGP(0), AS_PATH=[64512, 64513] (4-byte), NEXT_HOP=192.0.2.1, NLRI=198.51.100.0/24
+    let raw: [u8; 56] = [
+        // 16-byte marker
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+        0x00u8, 56u8, // total length = 56
+        2u8,          // UPDATE
+        0x00u8, 0x00u8, // withdrawn len = 0
+        0x00u8, 29u8,   // total path attr len = 4 + 13 + 7 + 5? wait: let's count exact!
+        // ORIGIN: flags=0x40, type=1, len=1, val=0 (4 bytes)
+        0x40u8, 1u8, 1u8, 0u8,
+        // AS_PATH: flags=0x40, type=2, len=10, seg_type=2, count=2, 64512, 64513 (13 bytes)
+        0x40u8, 2u8, 10u8, 2u8, 2u8,
+        0x00u8, 0x00u8, 0xFCu8, 0x00u8,
+        0x00u8, 0x00u8, 0xFCu8, 0x01u8,
+        // NEXT_HOP: flags=0x40, type=3, len=4, 192.0.2.1 (7 bytes)
+        0x40u8, 3u8, 4u8, 192u8, 0u8, 2u8, 1u8,
+        // MED: flags=0x80, type=4, len=4, 100 (7 bytes) -> wait 4+13+7+7 = 31! Let's use 24 (no MED) or fix length.
+        // Wait: 19 + 2 + 2 + 29 + 4 = 56! Let's include ATOMIC_AGGREGATE (3 bytes: 0x40, 6, 0) + 2 bytes?
+        // Better: ORIGIN(4) + AS_PATH(13) + NEXT_HOP(7) + UNKNOWN(type=200,len=2 -> 5 bytes) = 29 bytes!
+        0xC0u8, 200u8, 2u8, 0xCAu8, 0xFEu8,
+        // NLRI: 198.51.100.0/24 (4 bytes)
+        24u8, 198u8, 51u8, 100u8,
+    ]
+    let msg: BgpMessage = decode_bgp_message_exact(raw, .Bits32, false)?
+    let reencoded: Vec<u8> = encode_bgp_message_to_vec(msg, .Bits32)?
+    assert bgp_bytes_eq(raw, reencoded.view_of())
+}
+
+test "bgp_malformed_attribute_rejection" {
+    // ORIGIN with value 3 -> InvalidOrigin
+    let bad_origin: [u8; 4] = [0x40u8, 1u8, 1u8, 3u8]
+    let r1: Reader = Reader.new(bad_origin)
+    let e1: bool = try {
+        let _ = decode_path_attribute(mut r1, .Bits32, false, .None)?
+        false
+    } catch {
+        WireError.InvalidOrigin { raw: 3u8 } => true,
+        _ => ?,
+    }
+    assert e1
+
+    // COMMUNITIES length 5 (not divisible by 4) -> InvalidAttributeLength
+    let bad_comm: [u8; 8] = [0xC0u8, 8u8, 5u8, 1u8, 2u8, 3u8, 4u8, 5u8]
+    let r2: Reader = Reader.new(bad_comm)
+    let e2: bool = try {
+        let _ = decode_path_attribute(mut r2, .Bits32, false, .None)?
+        false
+    } catch {
+        WireError.InvalidAttributeLength { attr_type: 8u8, length: 5u16 } => true,
+        _ => ?,
+    }
+    assert e2
+
+    // LARGE_COMMUNITIES length 10 (not divisible by 12) -> InvalidAttributeLength
+    let bad_lc: [u8; 13] = [0xC0u8, 32u8, 10u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let r3: Reader = Reader.new(bad_lc)
+    let e3: bool = try {
+        let _ = decode_path_attribute(mut r3, .Bits32, false, .None)?
+        false
+    } catch {
+        WireError.InvalidAttributeLength { attr_type: 32u8, length: 10u16 } => true,
+        _ => ?,
+    }
+    assert e3
+
+    // AS_PATH invalid segment type 9 -> InvalidAsPathSegmentType
+    let bad_as: [u8; 9] = [0x40u8, 2u8, 6u8, 9u8, 1u8, 0u8, 0u8, 0u8, 1u8]
+    let r4: Reader = Reader.new(bad_as)
+    let e4: bool = try {
+        let _ = decode_path_attribute(mut r4, .Bits32, false, .None)?
+        false
+    } catch {
+        WireError.InvalidAsPathSegmentType { raw: 9u8 } => true,
+        _ => ?,
+    }
+    assert e4
+
+    // MP_REACH_NLRI invalid next-hop length 7 -> InvalidNextHopLength
+    let bad_nh: [u8; 14] = [0x80u8, 14u8, 11u8, 0u8, 2u8, 1u8, 7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let r5: Reader = Reader.new(bad_nh)
+    let e5: bool = try {
+        let _ = decode_path_attribute(mut r5, .Bits32, false, .None)?
+        false
+    } catch {
+        WireError.InvalidNextHopLength { length: 7u8 } => true,
+        _ => ?,
+    }
+    assert e5
+}
+
+test "bgp_as_path_all_four_segment_types" {
+    let p: AsPath = AsPath {
+        segments: [
+            AsPathSegment { seg_type: .AsConfedSequence, asns: [65500u32, 65501u32] },
+            AsPathSegment { seg_type: .AsConfedSet, asns: [65510u32, 65511u32] },
+            AsPathSegment { seg_type: .AsSequence, asns: [3356u32, 174u32] },
+            AsPathSegment { seg_type: .AsSet, asns: [13335u32, 15169u32] },
+        ],
+    }
+    assert p.route_len() == 3u64
+    assert p.origin_asn() == .None
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_as_path(p, .Bits32, mut buf)?
+    let r: Reader = Reader.new(buf.view_of())
+    assert decode_as_path(mut r, .Bits32)? == p
+    assert r.is_empty()
+
+    let p16: AsPath = AsPath {
+        segments: [
+            AsPathSegment { seg_type: .AsConfedSet, asns: [64512u32] },
+            AsPathSegment { seg_type: .AsSequence, asns: [100u32, 200u32] },
+            AsPathSegment { seg_type: .AsSet, asns: [300u32] },
+        ],
+    }
+    assert p16.origin_asn() == .Some(300u32)
+    let buf16: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_as_path(p16, .Bits16, mut buf16)?
+    let r16: Reader = Reader.new(buf16.view_of())
+    assert decode_as_path(mut r16, .Bits16)? == p16
+}
+
+test "bgp_extended_communities_all_types" {
+    let ecs: Vec<ExtendedCommunity> = [
+        .TwoOctetAs { transitive: true, subtype: 0x02u8, global_admin: 65001u16, local_admin: 123456u32 },
+        .TwoOctetAs { transitive: false, subtype: 0x03u8, global_admin: 65002u16, local_admin: 654321u32 },
+        .Ipv4Addr { transitive: true, subtype: 0x02u8, global_admin: Ipv4Addr.new(192u8, 0u8, 2u8, 1u8), local_admin: 100u16 },
+        .Ipv4Addr { transitive: false, subtype: 0x03u8, global_admin: Ipv4Addr.new(198u8, 51u8, 100u8, 2u8), local_admin: 200u16 },
+        .FourOctetAs { transitive: true, subtype: 0x03u8, global_admin: 396982u32, local_admin: 42u16 },
+        .FourOctetAs { transitive: false, subtype: 0x02u8, global_admin: 4200000001u32, local_admin: 99u16 },
+        .Opaque { transitive: true, subtype: 0x06u8, value: 0xAABBCCDDEEFFu64 },
+        .Opaque { transitive: false, subtype: 0x00u8, value: 0x000000000002u64 },
+        .Raw { raw: 0x0600_0100_0000_0007u64 },
+    ]
+    assert ecs[0u64].is_route_target()
+    assert !ecs[1u64].is_route_origin()
+    assert ecs[2u64].is_route_target()
+    assert ecs[4u64].is_route_origin()
+    let attr: PathAttribute = PathAttribute.from_value(.ExtendedCommunities(ecs.clone()))
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_path_attribute(attr, .Bits32, false, mut out)?
+    let r: Reader = Reader.new(out.view_of())
+    assert decode_path_attribute(mut r, .Bits32, false, .None)? == attr
+}
+
+test "bgp_mp_reach_all_next_hop_lengths" {
+    let g: Ipv6Addr = Ipv6Addr.from_segments(0x2001u16, 0x0DB8u16, 0u16, 0u16, 0u16, 0u16, 0u16, 1u16)
+    let ll: Ipv6Addr = Ipv6Addr.from_segments(0xFE80u16, 0u16, 0u16, 0u16, 0u16, 0u16, 0u16, 2u16)
+    let nhs: [NextHop; 6] = [
+        .None,
+        .Ipv4(Ipv4Addr.new(192u8, 0u8, 2u8, 1u8)),
+        .Ipv6(g),
+        .VpnIpv6 { rd: 0x0001_0002_0003_0004u64, global: g },
+        .Ipv6LinkLocal { global: g, link_local: ll },
+        .VpnIpv6LinkLocal { rd1: 0x11u64, global: g, rd2: 0x22u64, link_local: ll },
+    ]
+    let expected_lens: [u8; 6] = [0u8, 4u8, 16u8, 24u8, 32u8, 48u8]
+    let i: u64 = 0u64
+    while i < 6u64 {
+        assert nhs[i].wire_len() == expected_lens[i]
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        encode_mp_next_hop(nhs[i], mut buf)
+        assert buf.len() == expected_lens[i].to_u64() + 1u64
+        let r: Reader = Reader.new(buf.view_of())
+        assert r.read_mp_next_hop()? == nhs[i]
+        assert r.is_empty()
+        i += 1u64
+    }
+}
+
+test "bgp_mp_unreach_eor_and_multicast" {
+    let eor: UpdateMessage = UpdateMessage {
+        withdrawn_routes: [],
+        attributes: [
+            PathAttribute.from_value(.MpUnreachNlri(MpUnreachNlri {
+                afi: .Ipv6,
+                safi: .Unicast,
+                withdrawn: [],
+            })),
+        ],
+        nlri: [],
+    }
+    let wire_eor: Vec<u8> = encode_bgp_message_to_vec(.Update(eor.clone()), .Bits32)?
+    assert decode_bgp_message_exact(wire_eor.view_of(), .Bits32, false)? == .Update(eor)
+
+    let mc: UpdateMessage = UpdateMessage {
+        withdrawn_routes: [],
+        attributes: [
+            PathAttribute.from_value(.Origin(.Igp)),
+            PathAttribute.from_value(.AsPath(AsPath.from_sequence([64512u32]))),
+            PathAttribute.from_value(.MpReachNlri(MpReachNlri {
+                afi: .Ipv4,
+                safi: .Multicast,
+                next_hop: .Ipv4(Ipv4Addr.new(10u8, 0u8, 0u8, 1u8)),
+                nlri: [NlriPrefix.plain(.V4(Ipv4Prefix.new(Ipv4Addr.new(224u8, 0u8, 0u8, 0u8), 4u8)?))],
+            })),
+            PathAttribute.from_value(.MpUnreachNlri(MpUnreachNlri {
+                afi: .Ipv4,
+                safi: .Multicast,
+                withdrawn: [NlriPrefix.plain(.V4(Ipv4Prefix.new(Ipv4Addr.new(239u8, 0u8, 0u8, 0u8), 8u8)?))],
+            })),
+        ],
+        nlri: [],
+    }
+    let wire_mc: Vec<u8> = encode_bgp_message_to_vec(.Update(mc.clone()), .Bits32)?
+    assert decode_bgp_message_exact(wire_mc.view_of(), .Bits32, false)? == .Update(mc)
+}
+
+test "bgp_open_error_cases" {
+    let bad_opt: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bgp_header(BgpHeader { length: 29u16, msg_type: .Open }, mut bad_opt)
+    bad_opt.push_byte(4u8)
+    bad_opt.push_u16_be(64512u16)
+    bad_opt.push_u16_be(180u16)
+    bad_opt.push_u32_be(0x01020304u32)
+    bad_opt.push_byte(5u8)
+    let e1: Result<BgpMessage, WireError> = try decode_bgp_message_exact(bad_opt.view_of(), .Bits32, false)
+    assert e1 == .Err(.InvalidOpenOptParamLen { declared: 5u16, available: 0u64 })
+
+    let bad_ap_cap: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_bgp_header(BgpHeader { length: 37u16, msg_type: .Open }, mut bad_ap_cap)
+    bad_ap_cap.push_byte(4u8)
+    bad_ap_cap.push_u16_be(64512u16)
+    bad_ap_cap.push_u16_be(90u16)
+    bad_ap_cap.push_u32_be(0xC0000201u32)
+    bad_ap_cap.push_byte(8u8)
+    bad_ap_cap.push_byte(2u8)
+    bad_ap_cap.push_byte(6u8)
+    bad_ap_cap.push_byte(69u8)
+    bad_ap_cap.push_byte(4u8)
+    bad_ap_cap.push_u16_be(1u16)
+    bad_ap_cap.push_byte(1u8)
+    bad_ap_cap.push_byte(4u8)
+    let e2: Result<BgpMessage, WireError> = try decode_bgp_message_exact(bad_ap_cap.view_of(), .Bits32, false)
+    assert e2 == .Err(.InvalidAddPathMode { raw: 4u8 })
+}

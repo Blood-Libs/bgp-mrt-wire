@@ -1,0 +1,564 @@
+/// BGP-4 Path Attributes (RFC 4271 / 4760 / 4456 / 1997 / 4360 / 5668 / 6793 / 8092)
+/// wire decoder and encoder, including RFC 6396 §4.3.4 abbreviated `MP_REACH_NLRI` in `TABLE_DUMP_V2`.
+namespace bgp_mrt_wire
+
+// ---------------------------------------------------------------------------
+// Attribute Flags & Context
+// ---------------------------------------------------------------------------
+
+/// Bit-flags octet of a BGP path attribute header (`@derive(Copy)`).
+@derive(Copy, Eq, Show)
+pub struct AttrFlags {
+    pub bits: u8
+}
+
+/// Well-known mandatory / discretionary attribute flags (`TRANSITIVE = 0x40`).
+@inline(always)
+pub fn AttrFlags.well_known() -> AttrFlags {
+    AttrFlags { bits: ATTR_FLAG_TRANSITIVE }
+}
+
+/// Optional transitive attribute flags (`OPTIONAL | TRANSITIVE = 0xC0`).
+@inline(always)
+pub fn AttrFlags.optional_transitive() -> AttrFlags {
+    AttrFlags { bits: ATTR_FLAG_OPTIONAL | ATTR_FLAG_TRANSITIVE }
+}
+
+/// Optional non-transitive attribute flags (`OPTIONAL = 0x80`).
+@inline(always)
+pub fn AttrFlags.optional_non_transitive() -> AttrFlags {
+    AttrFlags { bits: ATTR_FLAG_OPTIONAL }
+}
+
+/// True iff the Optional bit (`0x80`) is set.
+@inline(always)
+pub fn AttrFlags.is_optional(f: AttrFlags) -> bool {
+    (f.bits & ATTR_FLAG_OPTIONAL) != 0u8
+}
+
+/// True iff the Transitive bit (`0x40`) is set.
+@inline(always)
+pub fn AttrFlags.is_transitive(f: AttrFlags) -> bool {
+    (f.bits & ATTR_FLAG_TRANSITIVE) != 0u8
+}
+
+/// True iff the Partial bit (`0x20`) is set.
+@inline(always)
+pub fn AttrFlags.is_partial(f: AttrFlags) -> bool {
+    (f.bits & ATTR_FLAG_PARTIAL) != 0u8
+}
+
+/// True iff the Extended Length bit (`0x10`) is set (2-byte attribute length).
+@inline(always)
+pub fn AttrFlags.is_extended(f: AttrFlags) -> bool {
+    (f.bits & ATTR_FLAG_EXTENDED) != 0u8
+}
+
+/// Return a copy of `f` with the Extended Length bit set or cleared.
+@inline(always)
+pub fn AttrFlags.with_extended(f: AttrFlags, extended: bool) -> AttrFlags {
+    if extended {
+        AttrFlags { bits: f.bits | ATTR_FLAG_EXTENDED }
+    } else {
+        AttrFlags { bits: f.bits & (0xFFu8 ^ ATTR_FLAG_EXTENDED) }
+    }
+}
+
+/// Optional RIB entry context passed when decoding `TABLE_DUMP_V2` path attributes so
+/// abbreviated RFC 6396 §4.3.4 `MP_REACH_NLRI` records can inherit `(afi, safi, prefix)`.
+@derive(Copy, Eq, Show)
+pub enum RibAttrContext {
+    None
+    Rib { pub afi: Afi, pub safi: Safi, pub prefix: NlriPrefix }
+}
+
+// ---------------------------------------------------------------------------
+// Path Attribute Value Types
+// ---------------------------------------------------------------------------
+
+/// `MP_REACH_NLRI` attribute (type 14, RFC 4760 §3).
+@derive(Eq, Show)
+pub struct MpReachNlri {
+    pub afi: Afi
+    pub safi: Safi
+    pub next_hop: NextHop
+    pub nlri: Vec<NlriPrefix>
+}
+
+/// `MP_UNREACH_NLRI` attribute (type 15, RFC 4760 §4).
+@derive(Eq, Show)
+pub struct MpUnreachNlri {
+    pub afi: Afi
+    pub safi: Safi
+    pub withdrawn: Vec<NlriPrefix>
+}
+
+/// Typed BGP path attribute payload.
+@derive(Eq, Show)
+pub enum PathAttributeValue {
+    /// Type 1: `ORIGIN`
+    Origin(Origin)
+    /// Type 2: `AS_PATH`
+    AsPath(AsPath)
+    /// Type 3: `NEXT_HOP` (IPv4)
+    NextHop(Ipv4Addr)
+    /// Type 4: `MULTI_EXIT_DISC`
+    MultiExitDisc(u32)
+    /// Type 5: `LOCAL_PREF`
+    LocalPref(u32)
+    /// Type 6: `ATOMIC_AGGREGATE`
+    AtomicAggregate
+    /// Type 7: `AGGREGATOR` (2-byte or 4-byte ASN + IPv4 speaker address)
+    Aggregator { pub asn: u32, pub asn_len: AsnLength, pub ip: Ipv4Addr }
+    /// Type 8: `COMMUNITIES` (RFC 1997)
+    Communities(Vec<Community>)
+    /// Type 9: `ORIGINATOR_ID` (RFC 4456)
+    OriginatorId(Ipv4Addr)
+    /// Type 10: `CLUSTER_LIST` (RFC 4456)
+    ClusterList(Vec<Ipv4Addr>)
+    /// Type 14: `MP_REACH_NLRI` (RFC 4760)
+    MpReachNlri(MpReachNlri)
+    /// Type 15: `MP_UNREACH_NLRI` (RFC 4760)
+    MpUnreachNlri(MpUnreachNlri)
+    /// Type 16: `EXTENDED_COMMUNITIES` (RFC 4360 / 5668)
+    ExtendedCommunities(Vec<ExtendedCommunity>)
+    /// Type 17: `AS4_PATH` (RFC 6793, always 4-byte ASN)
+    As4Path(AsPath)
+    /// Type 18: `AS4_AGGREGATOR` (RFC 6793, always 4-byte ASN + IPv4)
+    As4Aggregator { pub asn: u32, pub ip: Ipv4Addr }
+    /// Type 32: `LARGE_COMMUNITIES` (RFC 8092)
+    LargeCommunities(Vec<LargeCommunity>)
+    /// Any other attribute type code preserved verbatim.
+    Unknown { pub type_code: u8, pub data: Vec<u8> }
+}
+
+/// Wire type code of a `PathAttributeValue`.
+pub fn PathAttributeValue.type_code(v: PathAttributeValue) -> u8 {
+    match v {
+        .Origin(_) => 1u8,
+        .AsPath(_) => 2u8,
+        .NextHop(_) => 3u8,
+        .MultiExitDisc(_) => 4u8,
+        .LocalPref(_) => 5u8,
+        .AtomicAggregate => 6u8,
+        .Aggregator { .. } => 7u8,
+        .Communities(_) => 8u8,
+        .OriginatorId(_) => 9u8,
+        .ClusterList(_) => 10u8,
+        .MpReachNlri(_) => 14u8,
+        .MpUnreachNlri(_) => 15u8,
+        .ExtendedCommunities(_) => 16u8,
+        .As4Path(_) => 17u8,
+        .As4Aggregator { .. } => 18u8,
+        .LargeCommunities(_) => 32u8,
+        .Unknown { type_code, .. } => type_code,
+    }
+}
+
+/// Default RFC attribute flags (excluding `EXTENDED`, which is set automatically when payload > 255 B).
+pub fn PathAttributeValue.default_flags(v: PathAttributeValue) -> AttrFlags {
+    match v {
+        .Origin(_) | .AsPath(_) | .NextHop(_) | .LocalPref(_) | .AtomicAggregate => {
+            AttrFlags.well_known()
+        },
+        .MultiExitDisc(_)
+        | .OriginatorId(_)
+        | .ClusterList(_)
+        | .MpReachNlri(_)
+        | .MpUnreachNlri(_) => AttrFlags.optional_non_transitive(),
+        .Aggregator { .. }
+        | .Communities(_)
+        | .ExtendedCommunities(_)
+        | .As4Path(_)
+        | .As4Aggregator { .. }
+        | .LargeCommunities(_)
+        | .Unknown { .. } => AttrFlags.optional_transitive(),
+    }
+}
+
+/// Complete BGP path attribute pairing its wire flags with its decoded value.
+@derive(Eq, Show)
+pub struct PathAttribute {
+    pub flags: AttrFlags
+    pub value: PathAttributeValue
+}
+
+/// Construct a `PathAttribute` using standard RFC flags for `value`.
+pub fn PathAttribute.from_value(move value: PathAttributeValue) -> PathAttribute {
+    let flags: AttrFlags = value.default_flags()
+    PathAttribute { flags, value }
+}
+
+// ---------------------------------------------------------------------------
+// Path Attribute Decoding
+// ---------------------------------------------------------------------------
+
+/// Decode an `AS_PATH` (or `AS4_PATH`) value buffer into an `AsPath`.
+pub fn decode_as_path(mut r: Reader, asn_len: AsnLength) -> AsPath fails { WireError } {
+    let segments: Vec<AsPathSegment> = Vec.with_capacity<AsPathSegment>(2u64)
+    let width: u64 = asn_len.byte_len()
+    while !r.is_empty() {
+        let raw_seg: u8 = r.read_u8()?
+        let seg_type: AsSegmentType = AsSegmentType.from_u8(raw_seg)?
+        let count: u64 = r.read_u8()?.to_u64()
+        let need: u64 = count * width
+        if r.remaining() < need {
+            fail .UnexpectedEof { offset: r.pos(), needed: need }
+        }
+        let asns: Vec<u32> = Vec.with_capacity<u32>(count)
+        let i: u64 = 0u64
+        while i < count {
+            asns.push(r.read_asn(asn_len)?)
+            i += 1u64
+        }
+        segments.push(AsPathSegment { seg_type, asns })
+    }
+    AsPath { segments }
+}
+
+priv fn decode_communities(mut r: Reader) -> Vec<Community> fails { WireError } {
+    let rem: u64 = r.remaining()
+    if (rem & 3u64) != 0u64 {
+        fail .InvalidAttributeLength { attr_type: 8u8, length: rem.to_u16() }
+    }
+    let count: u64 = rem >> 2u64
+    let out: Vec<Community> = Vec.with_capacity<Community>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(Community.from_u32(r.read_u32_be()?))
+        i += 1u64
+    }
+    out
+}
+
+priv fn decode_cluster_list(mut r: Reader) -> Vec<Ipv4Addr> fails { WireError } {
+    let rem: u64 = r.remaining()
+    if (rem & 3u64) != 0u64 {
+        fail .InvalidAttributeLength { attr_type: 10u8, length: rem.to_u16() }
+    }
+    let count: u64 = rem >> 2u64
+    let out: Vec<Ipv4Addr> = Vec.with_capacity<Ipv4Addr>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(r.read_ipv4()?)
+        i += 1u64
+    }
+    out
+}
+
+priv fn decode_extended_communities(mut r: Reader) -> Vec<ExtendedCommunity> fails { WireError } {
+    let rem: u64 = r.remaining()
+    if (rem & 7u64) != 0u64 {
+        fail .InvalidAttributeLength { attr_type: 16u8, length: rem.to_u16() }
+    }
+    let count: u64 = rem >> 3u64
+    let out: Vec<ExtendedCommunity> = Vec.with_capacity<ExtendedCommunity>(count)
+    let i: u64 = 0u64
+    while i < count {
+        out.push(ExtendedCommunity.from_u64(r.read_u64_be()?))
+        i += 1u64
+    }
+    out
+}
+
+priv fn decode_large_communities(mut r: Reader) -> Vec<LargeCommunity> fails { WireError } {
+    let rem: u64 = r.remaining()
+    if (rem % 12u64) != 0u64 {
+        fail .InvalidAttributeLength { attr_type: 32u8, length: rem.to_u16() }
+    }
+    let count: u64 = rem / 12u64
+    let out: Vec<LargeCommunity> = Vec.with_capacity<LargeCommunity>(count)
+    let i: u64 = 0u64
+    while i < count {
+        let global_admin: u32 = r.read_u32_be()?
+        let local_data_1: u32 = r.read_u32_be()?
+        let local_data_2: u32 = r.read_u32_be()?
+        out.push(LargeCommunity { global_admin, local_data_1, local_data_2 })
+        i += 1u64
+    }
+    out
+}
+
+priv fn decode_mp_reach_nlri(
+    mut r: Reader,
+    add_path: bool,
+    rib_ctx: RibAttrContext,
+) -> MpReachNlri fails { WireError } {
+    let first_zero: bool = match r.peek_u8() {
+        .Some(b) => b == 0u8,
+        .None => false,
+    }
+
+    if rib_ctx is .Rib { afi, safi, prefix } {
+        if !first_zero {
+            // RFC 6396 §4.3.4 abbreviated TABLE_DUMP_V2 MP_REACH_NLRI:
+            // Only Next-Hop Length + Next-Hop Address appear; AFI, SAFI, Reserved, and NLRI are omitted.
+            let next_hop: NextHop = r.read_mp_next_hop()?
+            if !r.is_empty() {
+                fail .TrailingBytes { remaining: r.remaining() }
+            }
+            return MpReachNlri { afi, safi, next_hop, nlri: [prefix] }
+        }
+    }
+
+    let afi: Afi = Afi.from_u16_strict(r.read_u16_be()?)?
+    let safi: Safi = Safi.from_u8(r.read_u8()?)
+    let next_hop: NextHop = r.read_mp_next_hop()?
+    let _reserved: u8 = r.read_u8()?
+    let nlri: Vec<NlriPrefix> = read_nlri_list(mut r, afi, NlriDecodeOptions { add_path, strict_bits: false })?
+    MpReachNlri { afi, safi, next_hop, nlri }
+}
+
+priv fn decode_mp_unreach_nlri(mut r: Reader, add_path: bool) -> MpUnreachNlri fails { WireError } {
+    let afi: Afi = Afi.from_u16_strict(r.read_u16_be()?)?
+    let safi: Safi = Safi.from_u8(r.read_u8()?)
+    let withdrawn: Vec<NlriPrefix> = read_nlri_list(mut r, afi, NlriDecodeOptions { add_path, strict_bits: false })?
+    MpUnreachNlri { afi, safi, withdrawn }
+}
+
+/// Decode one BGP path attribute from `r`.
+pub fn decode_path_attribute(
+    mut r: Reader,
+    asn_len: AsnLength,
+    add_path: bool,
+    rib_ctx: RibAttrContext,
+) -> PathAttribute fails { WireError } {
+    let flags: AttrFlags = AttrFlags { bits: r.read_u8()? }
+    let type_code: u8 = r.read_u8()?
+    let attr_len: u16 = if flags.is_extended() {
+        r.read_u16_be()?
+    } else {
+        r.read_u8()?.to_u16()
+    }
+    let body: Reader = r.sub_reader(attr_len.to_u64())?
+
+    let value: PathAttributeValue = match type_code {
+        1u8 => {
+            if attr_len != 1u16 {
+                fail .InvalidAttributeLength { attr_type: 1u8, length: attr_len }
+            }
+            .Origin(Origin.from_u8(body.read_u8()?)?)
+        },
+        2u8 => .AsPath(decode_as_path(mut body, asn_len)?),
+        3u8 => {
+            if attr_len != 4u16 {
+                fail .InvalidAttributeLength { attr_type: 3u8, length: attr_len }
+            }
+            .NextHop(body.read_ipv4()?)
+        },
+        4u8 => {
+            if attr_len != 4u16 {
+                fail .InvalidAttributeLength { attr_type: 4u8, length: attr_len }
+            }
+            .MultiExitDisc(body.read_u32_be()?)
+        },
+        5u8 => {
+            if attr_len != 4u16 {
+                fail .InvalidAttributeLength { attr_type: 5u8, length: attr_len }
+            }
+            .LocalPref(body.read_u32_be()?)
+        },
+        6u8 => {
+            if attr_len != 0u16 {
+                fail .InvalidAttributeLength { attr_type: 6u8, length: attr_len }
+            }
+            .AtomicAggregate
+        },
+        7u8 => {
+            if attr_len == 6u16 {
+                let asn: u32 = body.read_u16_be()?.to_u32()
+                let ip: Ipv4Addr = body.read_ipv4()?
+                .Aggregator { asn, asn_len: .Bits16, ip }
+            } else if attr_len == 8u16 {
+                let asn: u32 = body.read_u32_be()?
+                let ip: Ipv4Addr = body.read_ipv4()?
+                .Aggregator { asn, asn_len: .Bits32, ip }
+            } else {
+                fail .InvalidAttributeLength { attr_type: 7u8, length: attr_len }
+            }
+        },
+        8u8 => .Communities(decode_communities(mut body)?),
+        9u8 => {
+            if attr_len != 4u16 {
+                fail .InvalidAttributeLength { attr_type: 9u8, length: attr_len }
+            }
+            .OriginatorId(body.read_ipv4()?)
+        },
+        10u8 => .ClusterList(decode_cluster_list(mut body)?),
+        14u8 => .MpReachNlri(decode_mp_reach_nlri(mut body, add_path, rib_ctx)?),
+        15u8 => .MpUnreachNlri(decode_mp_unreach_nlri(mut body, add_path)?),
+        16u8 => .ExtendedCommunities(decode_extended_communities(mut body)?),
+        17u8 => .As4Path(decode_as_path(mut body, .Bits32)?),
+        18u8 => {
+            if attr_len != 8u16 {
+                fail .InvalidAttributeLength { attr_type: 18u8, length: attr_len }
+            }
+            let asn: u32 = body.read_u32_be()?
+            let ip: Ipv4Addr = body.read_ipv4()?
+            .As4Aggregator { asn, ip }
+        },
+        32u8 => .LargeCommunities(decode_large_communities(mut body)?),
+        _ => .Unknown { type_code, data: body.read_vec(attr_len.to_u64())? },
+    }
+
+    PathAttribute { flags, value }
+}
+
+/// Decode all BGP path attributes until `r` is exhausted.
+pub fn decode_path_attributes(
+    mut r: Reader,
+    asn_len: AsnLength,
+    add_path: bool,
+    rib_ctx: RibAttrContext,
+) -> Vec<PathAttribute> fails { WireError } {
+    let out: Vec<PathAttribute> = Vec.with_capacity<PathAttribute>(8u64)
+    while !r.is_empty() {
+        out.push(decode_path_attribute(mut r, asn_len, add_path, rib_ctx)?)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Path Attribute Encoding
+// ---------------------------------------------------------------------------
+
+/// Encode an `AsPath` payload into `out` using `asn_len`.
+pub fn encode_as_path(path: AsPath, asn_len: AsnLength, mut out: std.bytes.Bytes) fails { WireError } {
+    let i: u64 = 0u64
+    while i < path.segments.len() {
+        let seg: view AsPathSegment = path.segments[i]
+        let count: u64 = seg.asns.len()
+        if count > 255u64 {
+            fail .ValueTooLarge { value: count, max: 255u64 }
+        }
+        out.push_byte(seg.seg_type.to_u8())
+        out.push_byte(count.to_u8())
+        let j: u64 = 0u64
+        while j < count {
+            encode_asn(seg.asns[j], asn_len, mut out)?
+            j += 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn encode_attr_payload(
+    val: PathAttributeValue,
+    asn_len: AsnLength,
+    abbreviate_mp_reach: bool,
+    mut payload: std.bytes.Bytes,
+) fails { WireError } {
+    match val {
+        .Origin(o) => payload.push_byte(o.to_u8()),
+        .AsPath(p) => encode_as_path(p, asn_len, mut payload)?,
+        .NextHop(ip) => encode_ipv4(ip, mut payload),
+        .MultiExitDisc(med) => payload.push_u32_be(med),
+        .LocalPref(lp) => payload.push_u32_be(lp),
+        .AtomicAggregate => (),
+        .Aggregator { asn, ip, .. } => {
+            encode_asn(asn, asn_len, mut payload)?
+            encode_ipv4(ip, mut payload)
+        },
+        .Communities(cs) => {
+            let i: u64 = 0u64
+            while i < cs.len() {
+                payload.push_u32_be(cs[i].to_u32())
+                i += 1u64
+            }
+        },
+        .OriginatorId(ip) => encode_ipv4(ip, mut payload),
+        .ClusterList(ids) => {
+            let i: u64 = 0u64
+            while i < ids.len() {
+                encode_ipv4(ids[i], mut payload)
+                i += 1u64
+            }
+        },
+        .MpReachNlri(mp) => {
+            if abbreviate_mp_reach {
+                encode_mp_next_hop(mp.next_hop, mut payload)
+            } else {
+                payload.push_u16_be(mp.afi.to_u16())
+                payload.push_byte(mp.safi.to_u8())
+                encode_mp_next_hop(mp.next_hop, mut payload)
+                payload.push_byte(0u8) // reserved
+                let i: u64 = 0u64
+                while i < mp.nlri.len() {
+                    encode_nlri_prefix(mp.nlri[i], mut payload)?
+                    i += 1u64
+                }
+            }
+        },
+        .MpUnreachNlri(mp) => {
+            payload.push_u16_be(mp.afi.to_u16())
+            payload.push_byte(mp.safi.to_u8())
+            let i: u64 = 0u64
+            while i < mp.withdrawn.len() {
+                encode_nlri_prefix(mp.withdrawn[i], mut payload)?
+                i += 1u64
+            }
+        },
+        .ExtendedCommunities(ecs) => {
+            let i: u64 = 0u64
+            while i < ecs.len() {
+                payload.push_u64_be(ecs[i].to_u64())
+                i += 1u64
+            }
+        },
+        .As4Path(p) => encode_as_path(p, .Bits32, mut payload)?,
+        .As4Aggregator { asn, ip } => {
+            payload.push_u32_be(asn)
+            encode_ipv4(ip, mut payload)
+        },
+        .LargeCommunities(lcs) => {
+            let i: u64 = 0u64
+            while i < lcs.len() {
+                let lc: LargeCommunity = lcs[i]
+                payload.push_u32_be(lc.global_admin)
+                payload.push_u32_be(lc.local_data_1)
+                payload.push_u32_be(lc.local_data_2)
+                i += 1u64
+            }
+        },
+        .Unknown { data, .. } => payload.push_bytes(data.view_of()),
+    }
+}
+
+/// Encode a single BGP `PathAttribute` into `out` (automatically promoting to `EXTENDED` when > 255 B).
+pub fn encode_path_attribute(
+    attr: PathAttribute,
+    asn_len: AsnLength,
+    abbreviate_mp_reach: bool,
+    mut out: std.bytes.Bytes,
+) fails { WireError } {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    encode_attr_payload(attr.value, asn_len, abbreviate_mp_reach, mut payload)?
+    let plen: u64 = payload.len()
+    if plen > 65535u64 {
+        fail .ValueTooLarge { value: plen, max: 65535u64 }
+    }
+    let use_ext: bool = attr.flags.is_extended() || plen > 255u64
+    let wire_flags: AttrFlags = attr.flags.with_extended(use_ext)
+    out.push_byte(wire_flags.bits)
+    out.push_byte(attr.value.type_code())
+    if use_ext {
+        out.push_u16_be(plen.to_u16())
+    } else {
+        out.push_byte(plen.to_u8())
+    }
+    out.push_bytes(payload.view_of())
+}
+
+/// Encode a slice/vector of BGP path attributes into `out`.
+pub fn encode_path_attributes(
+    attrs: [PathAttribute],
+    asn_len: AsnLength,
+    abbreviate_mp_reach: bool,
+    mut out: std.bytes.Bytes,
+) fails { WireError } {
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        encode_path_attribute(attrs[i], asn_len, abbreviate_mp_reach, mut out)?
+        i += 1u64
+    }
+}

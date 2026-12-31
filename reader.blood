@@ -1,0 +1,481 @@
+/// Zero-copy `@derive(Copy)` big-endian binary reader and network-primitive wire codecs.
+///
+/// Uses `std.bytes.load_u{16,32,64}_be` directly over `[u8]` slices for zero-allocation header,
+/// address, ASN, and compact NLRI prefix decoding.
+namespace bgp_mrt_wire
+
+/// Zero-copy `@derive(Copy)` cursor over a borrowed byte slice `[u8]`.
+@derive(Copy)
+pub struct Reader {
+    priv data: [u8]
+    priv pos: u64
+}
+
+/// Create a `Reader` positioned at offset `0` of `data`.
+@inline(always)
+pub fn Reader.new(data: [u8]) -> Reader {
+    Reader { data, pos: 0u64 }
+}
+
+/// Current byte offset in the underlying slice.
+@inline(always)
+pub fn Reader.pos(r: Reader) -> u64 {
+    r.pos
+}
+
+/// Number of unread bytes remaining.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.remaining(r: Reader) -> u64 {
+    r.data.len() - r.pos
+}
+
+/// True iff no unread bytes remain.
+@inline(always)
+pub fn Reader.is_empty(r: Reader) -> bool {
+    r.pos >= r.data.len()
+}
+
+/// Borrow the full underlying slice.
+@inline(always)
+pub fn Reader.source(r: Reader) -> [u8] {
+    r.data
+}
+
+/// Peek the next unread byte without advancing, or `.None` at EOF.
+@inline(always)
+pub fn Reader.peek_u8(r: Reader) -> Option<u8> {
+    if r.pos < r.data.len() {
+        .Some(r.data[r.pos])
+    } else {
+        .None
+    }
+}
+
+/// Advance the cursor by `len` bytes and return a bounded sub-`Reader` over `[pos..pos + len]`.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.sub_reader(mut r: Reader, len: u64) -> Reader fails { WireError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < len {
+        fail .UnexpectedEof { offset: at, needed: len }
+    }
+    let end: u64 = at + len
+    r.pos = end
+    Reader { data: r.data[at..end], pos: 0u64 }
+}
+
+/// Read one unsigned byte.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.read_u8(mut r: Reader) -> u8 fails { WireError } {
+    let at: u64 = r.pos
+    if at >= r.data.len() {
+        fail .UnexpectedEof { offset: at, needed: 1u64 }
+    }
+    let v: u8 = r.data[at]
+    r.pos = at + 1u64
+    v
+}
+
+/// Read a big-endian unsigned 16-bit integer.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.read_u16_be(mut r: Reader) -> u16 fails { WireError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 2u64 {
+        fail .UnexpectedEof { offset: at, needed: 2u64 }
+    }
+    let v: u16 = std.bytes.load_u16_be(r.data, at)
+    r.pos = at + 2u64
+    v
+}
+
+/// Read a big-endian unsigned 32-bit integer.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.read_u32_be(mut r: Reader) -> u32 fails { WireError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 4u64 {
+        fail .UnexpectedEof { offset: at, needed: 4u64 }
+    }
+    let v: u32 = std.bytes.load_u32_be(r.data, at)
+    r.pos = at + 4u64
+    v
+}
+
+/// Read a big-endian unsigned 64-bit integer.
+@inline(always)
+@overflow(wrap)
+pub fn Reader.read_u64_be(mut r: Reader) -> u64 fails { WireError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 8u64 {
+        fail .UnexpectedEof { offset: at, needed: 8u64 }
+    }
+    let v: u64 = std.bytes.load_u64_be(r.data, at)
+    r.pos = at + 8u64
+    v
+}
+
+/// Copy `len` bytes into an owned `Vec<u8>`.
+@overflow(wrap)
+pub fn Reader.read_vec(mut r: Reader, len: u64) -> Vec<u8> fails { WireError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < len {
+        fail .UnexpectedEof { offset: at, needed: len }
+    }
+    let end: u64 = at + len
+    let out: Vec<u8> = r.data[at..end].to_vec()
+    r.pos = end
+    out
+}
+
+/// Read `len` UTF-8 bytes into an owned `str`.
+@overflow(wrap)
+pub fn Reader.read_utf8(mut r: Reader, len: u64) -> str fails { WireError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < len {
+        fail .UnexpectedEof { offset: at, needed: len }
+    }
+    let end: u64 = at + len
+    let s: str = std.bytes.to_str(r.data[at..end]) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at },
+    }
+    r.pos = end
+    s
+}
+
+/// Read a 4-byte IPv4 address (zero heap allocations).
+@inline(always)
+pub fn Reader.read_ipv4(mut r: Reader) -> Ipv4Addr fails { WireError } {
+    Ipv4Addr { bits: r.read_u32_be()? }
+}
+
+/// Read a 16-byte IPv6 address (zero heap allocations).
+@inline(always)
+@overflow(wrap)
+pub fn Reader.read_ipv6(mut r: Reader) -> Ipv6Addr fails { WireError } {
+    let at: u64 = r.pos
+    if r.data.len() - at < 16u64 {
+        fail .UnexpectedEof { offset: at, needed: 16u64 }
+    }
+    let hi: u64 = std.bytes.load_u64_be(r.data, at)
+    let lo: u64 = std.bytes.load_u64_be(r.data, at + 8u64)
+    r.pos = at + 16u64
+    Ipv6Addr { hi, lo }
+}
+
+/// Read an IPv4 or IPv6 address according to `afi`.
+@inline(always)
+pub fn Reader.read_ip(mut r: Reader, afi: Afi) -> IpAddr fails { WireError } {
+    match afi {
+        .Ipv4 => .V4(r.read_ipv4()?),
+        .Ipv6 => .V6(r.read_ipv6()?),
+        other => fail .InvalidAfi { raw: other.to_u16() },
+    }
+}
+
+/// Read a 2-octet or 4-octet ASN according to `asn_len`.
+@inline(always)
+pub fn Reader.read_asn(mut r: Reader, asn_len: AsnLength) -> u32 fails { WireError } {
+    match asn_len {
+        .Bits16 => r.read_u16_be()?.to_u32(),
+        .Bits32 => r.read_u32_be()?,
+    }
+}
+
+/// Read a compact BGP/MRT IPv4 NLRI prefix (`[bit_len][ceil(bit_len/8) octets]`), zero heap allocations.
+///
+/// When `strict_bits` is `true`, non-zero host bits past `bit_len` fail with `NonZeroPrefixHostBits`.
+@inline
+@overflow(wrap)
+pub fn Reader.read_ipv4_prefix(mut r: Reader, strict_bits: bool) -> Ipv4Prefix fails { WireError } {
+    let bit_len: u8 = r.read_u8()?
+    if bit_len > 32u8 {
+        fail .InvalidPrefixLength { afi: 1u16, bit_len }
+    }
+    let byte_len: u64 = (bit_len.to_u64() + 7u64) >> 3u64
+    let at: u64 = r.pos
+    if r.data.len() - at < byte_len {
+        fail .UnexpectedEof { offset: at, needed: byte_len }
+    }
+    let bits: u32 = match byte_len {
+        0u64 => 0u32,
+        1u64 => r.data[at].to_u32() << 24u32,
+        2u64 => std.bytes.load_u16_be(r.data, at).to_u32() << 16u32,
+        3u64 => (std.bytes.load_u16_be(r.data, at).to_u32() << 16u32)
+            | (r.data[at + 2u64].to_u32() << 8u32),
+        _ => std.bytes.load_u32_be(r.data, at),
+    }
+    if strict_bits {
+        let mask: u32 = ipv4_mask(bit_len)
+        if (bits & mask) != bits {
+            let last_byte: u8 = if byte_len > 0u64 { r.data[at + byte_len - 1u64] } else { 0u8 }
+            fail .NonZeroPrefixHostBits { bit_len, byte: last_byte }
+        }
+    }
+    r.pos = at + byte_len
+    Ipv4Prefix { addr: Ipv4Addr { bits }, len: bit_len }
+}
+
+/// Read a compact BGP/MRT IPv6 NLRI prefix (`[bit_len][ceil(bit_len/8) octets]`), zero heap allocations.
+///
+/// When `strict_bits` is `true`, non-zero host bits past `bit_len` fail with `NonZeroPrefixHostBits`.
+@inline
+@overflow(wrap)
+pub fn Reader.read_ipv6_prefix(mut r: Reader, strict_bits: bool) -> Ipv6Prefix fails { WireError } {
+    let bit_len: u8 = r.read_u8()?
+    if bit_len > 128u8 {
+        fail .InvalidPrefixLength { afi: 2u16, bit_len }
+    }
+    let byte_len: u64 = (bit_len.to_u64() + 7u64) >> 3u64
+    let at: u64 = r.pos
+    if r.data.len() - at < byte_len {
+        fail .UnexpectedEof { offset: at, needed: byte_len }
+    }
+    let hi: u64 = 0u64
+    let lo: u64 = 0u64
+    if byte_len == 0u64 {
+        // default route ::/0
+    } else if byte_len == 4u64 {
+        hi = std.bytes.load_u32_be(r.data, at).to_u64() << 32u64
+    } else if byte_len == 6u64 {
+        hi = (std.bytes.load_u32_be(r.data, at).to_u64() << 32u64)
+            | (std.bytes.load_u16_be(r.data, at + 4u64).to_u64() << 16u64)
+    } else if byte_len == 8u64 {
+        hi = std.bytes.load_u64_be(r.data, at)
+    } else if byte_len == 16u64 {
+        hi = std.bytes.load_u64_be(r.data, at)
+        lo = std.bytes.load_u64_be(r.data, at + 8u64)
+    } else if byte_len < 8u64 {
+        let i: u64 = 0u64
+        while i < byte_len {
+            let shift: u64 = 56u64 - (i << 3u64)
+            hi = hi | (r.data[at + i].to_u64() << shift)
+            i += 1u64
+        }
+    } else {
+        hi = std.bytes.load_u64_be(r.data, at)
+        let rem: u64 = byte_len - 8u64
+        let i: u64 = 0u64
+        while i < rem {
+            let shift: u64 = 56u64 - (i << 3u64)
+            lo = lo | (r.data[at + 8u64 + i].to_u64() << shift)
+            i += 1u64
+        }
+    }
+
+    if strict_bits {
+        let masks: (u64, u64) = ipv6_mask(bit_len)
+        if ((hi & masks.0) != hi) || ((lo & masks.1) != lo) {
+            let last_byte: u8 = if byte_len > 0u64 { r.data[at + byte_len - 1u64] } else { 0u8 }
+            fail .NonZeroPrefixHostBits { bit_len, byte: last_byte }
+        }
+    }
+    r.pos = at + byte_len
+    Ipv6Prefix { addr: Ipv6Addr { hi, lo }, len: bit_len }
+}
+
+/// Read an IPv4 or IPv6 prefix according to `afi` (zero heap allocations).
+@inline(always)
+pub fn Reader.read_prefix(mut r: Reader, afi: Afi, strict_bits: bool) -> Prefix fails { WireError } {
+    match afi {
+        .Ipv4 => .V4(r.read_ipv4_prefix(strict_bits)?),
+        .Ipv6 => .V6(r.read_ipv6_prefix(strict_bits)?),
+        other => fail .InvalidAfi { raw: other.to_u16() },
+    }
+}
+
+/// Options controlling NLRI prefix decoding.
+@derive(Copy, Eq, Show)
+pub struct NlriDecodeOptions {
+    /// Expect a 4-byte RFC 7911 ADD-PATH path identifier before each prefix.
+    pub add_path: bool = false
+    /// Reject prefixes with non-zero host bits past `bit_len`.
+    pub strict_bits: bool = false
+}
+
+/// Default NLRI decode options (`add_path: false`, `strict_bits: false`).
+@inline(always)
+pub fn NlriDecodeOptions.standard() -> NlriDecodeOptions {
+    NlriDecodeOptions { add_path: false, strict_bits: false }
+}
+
+/// Read an NLRI prefix according to `opts` (zero heap allocations).
+@inline(always)
+pub fn Reader.read_nlri_prefix(
+    mut r: Reader,
+    afi: Afi,
+    opts: NlriDecodeOptions,
+) -> NlriPrefix fails { WireError } {
+    let path_id: Option<u32> = if opts.add_path {
+        .Some(r.read_u32_be()?)
+    } else {
+        .None
+    }
+    let prefix: Prefix = r.read_prefix(afi, opts.strict_bits)?
+    NlriPrefix { prefix, path_id }
+}
+
+/// Read a list of NLRI prefixes until `r` is exhausted.
+pub fn read_nlri_list(
+    mut r: Reader,
+    afi: Afi,
+    opts: NlriDecodeOptions,
+) -> Vec<NlriPrefix> fails { WireError } {
+    let est: u64 = r.remaining() / (if opts.add_path { 6u64 } else { 3u64 })
+    let out: Vec<NlriPrefix> = Vec.with_capacity<NlriPrefix>(est)
+    while !r.is_empty() {
+        out.push(r.read_nlri_prefix(afi, opts)?)
+    }
+    out
+}
+
+/// Read an `MP_REACH_NLRI` next-hop field (`nh_len` octet followed by address octets), zero heap allocations.
+@inline
+pub fn Reader.read_mp_next_hop(mut r: Reader) -> NextHop fails { WireError } {
+    let nh_len: u8 = r.read_u8()?
+    match nh_len {
+        0u8 => .None,
+        4u8 => .Ipv4(r.read_ipv4()?),
+        16u8 => .Ipv6(r.read_ipv6()?),
+        24u8 => {
+            let rd: u64 = r.read_u64_be()?
+            let global: Ipv6Addr = r.read_ipv6()?
+            .VpnIpv6 { rd, global }
+        },
+        32u8 => {
+            let global: Ipv6Addr = r.read_ipv6()?
+            let link_local: Ipv6Addr = r.read_ipv6()?
+            .Ipv6LinkLocal { global, link_local }
+        },
+        48u8 => {
+            let rd1: u64 = r.read_u64_be()?
+            let global: Ipv6Addr = r.read_ipv6()?
+            let rd2: u64 = r.read_u64_be()?
+            let link_local: Ipv6Addr = r.read_ipv6()?
+            .VpnIpv6LinkLocal { rd1, global, rd2, link_local }
+        },
+        _ => fail .InvalidNextHopLength { length: nh_len },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Wire Encoding Primitives
+// ---------------------------------------------------------------------------
+
+/// Encode an IPv4 address (4 bytes BE) into `out`.
+@inline(always)
+pub fn encode_ipv4(ip: Ipv4Addr, mut out: std.bytes.Bytes) {
+    out.push_u32_be(ip.bits)
+}
+
+/// Encode an IPv6 address (16 bytes BE) into `out`.
+@inline(always)
+pub fn encode_ipv6(ip: Ipv6Addr, mut out: std.bytes.Bytes) {
+    out.push_u64_be(ip.hi)
+    out.push_u64_be(ip.lo)
+}
+
+/// Encode an IPv4 or IPv6 address into `out`.
+@inline(always)
+pub fn encode_ip(ip: IpAddr, mut out: std.bytes.Bytes) {
+    match ip {
+        .V4(v4) => encode_ipv4(v4, mut out),
+        .V6(v6) => encode_ipv6(v6, mut out),
+    }
+}
+
+/// Encode a 2-octet or 4-octet ASN into `out`.
+@inline(always)
+pub fn encode_asn(asn: u32, asn_len: AsnLength, mut out: std.bytes.Bytes) fails { WireError } {
+    match asn_len {
+        .Bits16 => {
+            if asn > 65535u32 {
+                fail .ValueTooLarge { value: asn.to_u64(), max: 65535u64 }
+            }
+            out.push_u16_be(asn.to_u16())
+        },
+        .Bits32 => out.push_u32_be(asn),
+    }
+}
+
+/// Encode a compact IPv4 prefix (`[bit_len][ceil(bit_len/8) octets]`) into `out`.
+pub fn encode_ipv4_prefix(p: Ipv4Prefix, mut out: std.bytes.Bytes) fails { WireError } {
+    if p.len > 32u8 {
+        fail .InvalidPrefixLength { afi: 1u16, bit_len: p.len }
+    }
+    out.push_byte(p.len)
+    let byte_len: u64 = p.wire_octet_len()
+    let o: [u8; 4] = p.addr.octets()
+    let i: u64 = 0u64
+    while i < byte_len {
+        out.push_byte(o[i])
+        i += 1u64
+    }
+}
+
+/// Encode a compact IPv6 prefix (`[bit_len][ceil(bit_len/8) octets]`) into `out`.
+pub fn encode_ipv6_prefix(p: Ipv6Prefix, mut out: std.bytes.Bytes) fails { WireError } {
+    if p.len > 128u8 {
+        fail .InvalidPrefixLength { afi: 2u16, bit_len: p.len }
+    }
+    out.push_byte(p.len)
+    let byte_len: u64 = p.wire_octet_len()
+    let o: [u8; 16] = p.addr.octets()
+    let i: u64 = 0u64
+    while i < byte_len {
+        out.push_byte(o[i])
+        i += 1u64
+    }
+}
+
+/// Encode an IPv4 or IPv6 prefix into `out`.
+@inline(always)
+pub fn encode_prefix(p: Prefix, mut out: std.bytes.Bytes) fails { WireError } {
+    match p {
+        .V4(v4) => encode_ipv4_prefix(v4, mut out)?,
+        .V6(v6) => encode_ipv6_prefix(v6, mut out)?,
+    }
+}
+
+/// Encode an NLRI prefix (including its 4-byte ADD-PATH `path_id` when present) into `out`.
+@inline(always)
+pub fn encode_nlri_prefix(p: NlriPrefix, mut out: std.bytes.Bytes) fails { WireError } {
+    if p.path_id is .Some(id) {
+        out.push_u32_be(id)
+    }
+    encode_prefix(p.prefix, mut out)?
+}
+
+/// Encode an `MP_REACH_NLRI` next-hop field (`[nh_len][nh_bytes]`) into `out`.
+pub fn encode_mp_next_hop(nh: NextHop, mut out: std.bytes.Bytes) {
+    match nh {
+        .None => out.push_byte(0u8),
+        .Ipv4(v4) => {
+            out.push_byte(4u8)
+            encode_ipv4(v4, mut out)
+        },
+        .Ipv6(v6) => {
+            out.push_byte(16u8)
+            encode_ipv6(v6, mut out)
+        },
+        .Ipv6LinkLocal { global, link_local } => {
+            out.push_byte(32u8)
+            encode_ipv6(global, mut out)
+            encode_ipv6(link_local, mut out)
+        },
+        .VpnIpv6 { rd, global } => {
+            out.push_byte(24u8)
+            out.push_u64_be(rd)
+            encode_ipv6(global, mut out)
+        },
+        .VpnIpv6LinkLocal { rd1, global, rd2, link_local } => {
+            out.push_byte(48u8)
+            out.push_u64_be(rd1)
+            encode_ipv6(global, mut out)
+            out.push_u64_be(rd2)
+            encode_ipv6(link_local, mut out)
+        },
+    }
+}

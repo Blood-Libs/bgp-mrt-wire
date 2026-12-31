@@ -1,0 +1,55 @@
+/// Error taxonomy for BGP-4 (RFC 4271 / 4760 / 6793 / 7911) and MRT (RFC 6396 / 8050) wire codecs.
+///
+/// Every variant is `@derive(Copy, Eq, Show)` with primitive integer payloads so error paths
+/// allocate zero heap memory and `@budget(max_heap_allocs: 0)` verification works on both
+/// success and failure paths.
+namespace bgp_mrt_wire
+
+/// All recoverable wire-decoding and wire-encoding errors in `bgp_mrt_wire`.
+@derive(Copy, Eq, Show)
+pub enum WireError {
+    /// Input ended before the required number of bytes were available.
+    UnexpectedEof { pub offset: u64, pub needed: u64 }
+    /// BGP-4 16-byte marker did not consist of 16 `0xFF` octets (RFC 4271 §4.1).
+    InvalidMarker { pub offset: u64 }
+    /// BGP-4 header length violated RFC 4271 / RFC 8654 bounds (`< 19`, `OPEN > 4096`, `KEEPALIVE != 19`).
+    InvalidBgpLength { pub length: u16 }
+    /// Unrecognized BGP-4 message type code (valid values: `1..=5`).
+    InvalidBgpMessageType { pub raw: u8 }
+    /// BGP OPEN optional-parameters length disagreed with available octets or RFC 9072 framing.
+    InvalidOpenOptParamLen { pub declared: u16, pub available: u64 }
+    /// Prefix bit length exceeded address-family limit (`> 32` for IPv4, `> 128` for IPv6).
+    InvalidPrefixLength { pub afi: u16, pub bit_len: u8 }
+    /// Host bits after `bit_len` in an NLRI prefix were non-zero under strict validation.
+    NonZeroPrefixHostBits { pub bit_len: u8, pub byte: u8 }
+    /// Unrecognized or unsupported Address Family Identifier in this context.
+    InvalidAfi { pub raw: u16 }
+    /// Unrecognized or unsupported Subsequent Address Family Identifier in this context.
+    InvalidSafi { pub raw: u8 }
+    /// Invalid `ORIGIN` attribute code (valid values: `0=IGP`, `1=EGP`, `2=INCOMPLETE`).
+    InvalidOrigin { pub raw: u8 }
+    /// Invalid `AS_PATH` / `AS4_PATH` segment type (valid values: `1..=4`).
+    InvalidAsPathSegmentType { pub raw: u8 }
+    /// Path attribute payload length violated its RFC-defined size or divisibility constraints.
+    InvalidAttributeLength { pub attr_type: u8, pub length: u16 }
+    /// `MP_REACH_NLRI` next-hop length was not one of `{0, 4, 16, 24, 32, 48}`.
+    InvalidNextHopLength { pub length: u8 }
+    /// Unrecognized or unsupported MRT record type.
+    InvalidMrtType { pub raw: u16 }
+    /// Unrecognized or unsupported MRT subtype for a given MRT type.
+    InvalidMrtSubtype { pub mrt_type: u16, pub subtype: u16 }
+    /// Invalid MRT header length (e.g. `_ET` length `< 4`).
+    InvalidMrtLength { pub length: u32 }
+    /// Invalid BGP FSM state code in `BGP4MP` state-change record (valid values: `1..=8`).
+    InvalidBgpState { pub raw: u16 }
+    /// Invalid RFC 7911 ADD-PATH send/receive capability mode (valid values: `1..=3`).
+    InvalidAddPathMode { pub raw: u8 }
+    /// Invalid UTF-8 encountered in a text field (e.g. `PEER_INDEX_TABLE` view name).
+    InvalidUtf8 { pub at: u64 }
+    /// Encoded value or field length exceeded wire format maximum.
+    ValueTooLarge { pub value: u64, pub max: u64 }
+    /// Inconsistent ADD-PATH path_id presence or mismatched IPv4/IPv6 families during encoding.
+    InconsistentEncoding
+    /// Trailing unconsumed bytes remained in a delimited BGP/MRT frame.
+    TrailingBytes { pub remaining: u64 }
+}
