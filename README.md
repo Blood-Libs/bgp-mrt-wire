@@ -1,8 +1,18 @@
 # `bgp_mrt_wire` — Pure Blood BGP-4 & MRT Wire Parser and Encoder
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/bgp-mrt-wire@v0.1.0 --name bgp_mrt_wire` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/bgp-mrt-wire/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/bgp-mrt-wire/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/bgp-mrt-wire@v0.1.0 --name bgp_mrt_wire`
+> **Docs & Benchmarks:** [blood-libs.github.io/bgp-mrt-wire/](https://blood-libs.github.io/bgp-mrt-wire/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Web, HTTP & Wire Protocols
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.158 ms | 0.359 ms | **Blood 2.27× faster** |
+| WASM32 `Oz` gz | 17.9 KiB | 66.9 KiB | -73% |
+| Native ELF / RSS | 188.2 KiB / 1912 KiB | 506.1 KiB / 2320 KiB | -63% ELF |
+| LLVM Tests | 30/30 passed (1.30s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Complete, clean-room binary parser and encoder for **BGP-4** (RFC 4271 / 4760 / 5492 / 6793 /
 7911 / 8092 / 8654 / 9072) and **MRT Routing Information Export Format** (RFC 6396 / 8050:
