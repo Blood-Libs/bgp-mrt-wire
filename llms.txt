@@ -26,3 +26,6 @@
 - `mrt.blood` (929 LOC, 6 pub fn, 20 pub types)
 - `net.blood` (636 LOC, 2 pub fn, 11 pub types)
 - `reader.blood` (481 LOC, 10 pub fn, 2 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
