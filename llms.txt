@@ -1,0 +1,28 @@
+# bgp-mrt-wire (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) RFC 4271 BGP-4 & RFC 6396/8050 MRT binary routing codec: OPEN/UPDATE/NOTIFICATION/KEEPALIVE, MP-BGP, Communities, TABLE_DUMP_V2 & BGP4MP
+
+- Version: v0.1.0
+- Package name: bgp_mrt_wire
+- Install: `blood pkg add github:Blood-Libs/bgp-mrt-wire@v0.1.0 --name bgp_mrt_wire`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/bgp-mrt-wire
+- Docs: https://blood-libs.github.io/bgp-mrt-wire/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.158 ms vs Rust 0.359 ms (2.27x Rust/Blood)
+- WASM32: Blood 0.383 ms vs Rust 0.533 ms
+- Native ELF: Blood 188.2 KiB vs Rust 506.1 KiB (-63%)
+- Peak RSS: Blood 1912 KiB vs Rust 2320 KiB (-18%)
+
+## Modules (7 source files, 5489 LOC, 38 pub fn)
+- `attributes.blood` (564 LOC, 6 pub fn, 6 pub types)
+- `bgp.blood` (501 LOC, 12 pub fn, 2 pub types)
+- `bgp_types.blood` (689 LOC, 2 pub fn, 31 pub types)
+- `error.blood` (55 LOC, 0 pub fn, 1 pub types)
+- `mrt.blood` (929 LOC, 6 pub fn, 20 pub types)
+- `net.blood` (636 LOC, 2 pub fn, 11 pub types)
+- `reader.blood` (481 LOC, 10 pub fn, 2 pub types)
